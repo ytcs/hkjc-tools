@@ -129,6 +129,11 @@ DEPS = {
 METRIC_W = {"HV": 3.10}
 
 
+def _line_withheld(bnd, cum) -> bool:
+    """The official record (``official_boundaries``) has the line as its last boundary and no runner's time there."""
+    return bool(len(bnd)) and bnd[-1] == 0 and not any(np.isfinite(c[-1]) for c in cum.values())
+
+
 def upstream(stage: str) -> set:
     """Every stage ``stage`` depends on, transitively."""
     out, todo = set(), list(DEPS[stage])
@@ -1825,7 +1830,7 @@ class RaceRun:
             big = {h: round(w, 2) for h, w in warp.items() if w > 0.05}
             self.log(f"   fuse_final: re-timed onto the official finish (max shift {max(warp.values()):.3f} s"
                      + (f"; > 0.05 s: {big}" if big else "") + ")")
-        ctr = {"anchors": [] if raw_bias is None else [float(x) for x in raw_bias[0]]}
+        ctr = {"anchors": self._axis_anchors(raw_bias)}
         self._write_paths(pf, "paths.parquet", contract=ctr)
         self.log(f"   fuse_final: {len(pf)}/{len(horses)} horses")
 
@@ -1956,8 +1961,9 @@ class RaceRun:
         return np.where(t > kt[-1], kw[-1] + d[-1] * (t - kt[-1]), w)
 
     # m: the render metric bias at the line minus at the last official boundary before it (per-style median over
-    # development races' video paths: silk +1.07; disc -0.50, within its spread of zero (sd 2.4 m), so 0)
-    FINISH_STEP = {"silk": 1.07, "disc": 0.0}
+    # development races' video paths: silk +1.07; disc -0.50, within its spread of zero (sd 2.4 m), so 0); keyed by
+    # ``render_style()``
+    FINISH_STEP = {"silk": 1.07, "circle": 0.0}
 
     def _metric_bias(self, paths):
         """(s at the official boundaries, shared render metric bias b there, m) or None; a boundary the
@@ -1980,7 +1986,7 @@ class RaceRun:
                     v = np.interp(tr, p.t[1:], np.diff(p.s) / np.diff(p.t))
                     r.append((tr - c[j]) * v)  # path late by dt -> render s short by v*dt
             bs.append((D - bd, float(np.median(r)) if len(r) >= 3 else np.nan))
-        fin_hidden = bool(len(bnd)) and bnd[-1] == 0 and not any(np.isfinite(c[-1]) for c in cum.values())
+        fin_hidden = _line_withheld(bnd, cum)
         bs = [(sb, b) for sb, b in bs if np.isfinite(b)]
         if not bs:
             return None
@@ -1991,6 +1997,17 @@ class RaceRun:
         sb, b = sb[o], b[o]
         self.log(f"   fuse: render metric bias at boundaries (m): {np.round(b, 2).tolist()}")
         return sb, b
+
+    def _axis_anchors(self, bias) -> list:
+        """s of the boundaries ``bias`` (``_metric_bias``) was measured at: the contract's shared-axis anchors. A
+        withheld line carries the prior step ``FINISH_STEP``, not a measurement, so it is no anchor (the axis error
+        is not zero there)."""
+        if bias is None:
+            return []
+        sb = [float(x) for x in bias[0]]
+        if _line_withheld(*self.info.official_boundaries()):
+            sb = [x for x in sb if x != float(self.info.distance)]
+        return sb
 
     def _shape_bias(self, bias):
         """With ``metric_w`` > 0 the bias table (s, shift) becomes ds(s) + the bias left at the visible

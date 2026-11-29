@@ -184,6 +184,37 @@ def test_withheld_boundary_is_withheld_from_metric_bias():
     assert len(sb1) == 2 and 1200.0 - 400.0 not in sb1.tolist()
 
 
+@pytest.mark.parametrize("style", ["silk", "circle"])
+def test_withheld_finish_takes_the_prior_step_and_is_no_axis_anchor(style):
+    """With the line withheld the bias there is the last visible boundary's plus FINISH_STEP of the run's render
+    style (every style ``render_style`` returns has one), and the line is not among the contract's axis anchors:
+    the step is a prior, not a measurement."""
+    import polars as pl
+
+    from hkjc.data import Mask, MaskedRace
+
+    secs = pl.DataFrame(
+        {
+            "runner": [r for r in (1, 2, 3) for _ in range(3)],
+            "section": [1, 2, 3] * 3,
+            "section_time": [24.0, 24.0, 24.0] * 3,
+        }
+    )
+    info = SimpleNamespace(sectionals=secs, distance=1200.0)
+    t = np.linspace(0, 80, 801)
+    paths = {h: SimpleNamespace(t=t, s=15.0 * t, sd_s=np.full_like(t, 0.2)) for h in (1, 2, 3)}
+    run = SimpleNamespace(info=MaskedRace(info), log=lambda *a: None, FINISH_STEP=RaceRun.FINISH_STEP,
+                          render_style=lambda: style)
+    full = RaceRun._metric_bias(run, paths)
+    assert RaceRun._axis_anchors(run, full) == [400.0, 800.0, 1200.0]  # every boundary measured: all anchors
+    run.info = MaskedRace(info, Mask(boundary=2))
+    sb, b = RaceRun._metric_bias(run, paths)
+    assert sb.tolist() == [400.0, 800.0, 1200.0]
+    assert b[2] == pytest.approx(b[1] + RaceRun.FINISH_STEP[style])
+    assert RaceRun._axis_anchors(run, (sb, b)) == [400.0, 800.0]
+    assert RaceRun._axis_anchors(run, None) == []
+
+
 def test_status_records_the_failed_stage(tmp_path):
     R = _run(tmp_path, _Failing)
     with pytest.raises(RuntimeError):

@@ -96,7 +96,8 @@ Evidence part (from `observe` on, `pipeline.READS_EVIDENCE`), for held-out scori
 
 Select it with `RaceRun(info, mask=...)`, CLI `--mask SPEC`, or env `HKJC_MASK`; a spec is `none` or
 `;`-joined parts `boundary=J[+K...]` | `subsplit=K` | `outcome`, `dets=I,J,...`, `discs=P` | `discs=P@PHASE`, `legend=P` | `legend=P@PHASE`
-(`HKJC_FINAL_HOLDOUT=j` is an alias for `boundary=j`; setting both is an error). A masked run writes
+(`HKJC_FINAL_HOLDOUT=j` is an alias for `boundary=j`; setting both is an error). A boundary or sub-split index the
+race's record does not have is an error (it would withhold nothing). A masked run writes
 `paths.parquet` and `validation.json` like any other, so give it its own `root`: the run dir records a
 non-empty mask in `mask.txt`, and a run refuses a dir whose mask-dependent artifacts were made under another
 mask (the outcome part governs `fuse_final`/`validate`, the evidence part `observe` and everything downstream;
@@ -611,7 +612,7 @@ none of the additions is a stage output or cache key.
   paths unchanged):
   - `sd_s_axis`: sd of the shared distance-axis error, a race-level latent b(s) common to every horse at the same s.
     Its core is a stationary OU process along s (`AXIS_S2`, correlation length `AXIS_ELL`) conditioned on its values
-    at the visible anchors (the boundaries `_metric_bias` set a bias at); a scale mixture (weight `AXIS_PI` at `AXIS_K`
+    at the visible anchors (the boundaries `_metric_bias` measured a bias at; a withheld line's prior step is none); a scale mixture (weight `AXIS_PI` at `AXIS_K`
     × the core sd) gives it a heavy tail, and the column is the mixture sd. NaN without an anchor.
   - `sd_s_horse`: a per-horse persistent term (`HORSE_VAR` by render style; correlation 1 along the path, independent
     across horses).
