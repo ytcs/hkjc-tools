@@ -126,18 +126,24 @@ def lat_solve(ab, r, c0, lb, ub, ld_prior):
     tgt = np.zeros(n)
     big = ab[0].max()
     x = np.zeros(n)
+    any_pen = False
     for _ in range(8):
-        abp = ab.copy()
-        for j in range(n):
-            abp[0, j] += pen[j]
-        cf, ok = band_chol(abp)
-        x = band_solve(cf, r + pen * tgt)
+        if any_pen:
+            abp = ab.copy()
+            for j in range(n):
+                abp[0, j] += pen[j]
+            cf, ok = band_chol(abp)
+            x = band_solve(cf, r + pen * tgt)
+        else:
+            cf, ok = band_chol(ab)
+            x = band_solve(cf, r)
         any_v = False
         for j in range(n):
             if pen[j] == 0.0 and (x[j] < lb - 1e-6 or x[j] > ub + 1e-6):
                 any_v = True
         if not any_v:
             break
+        any_pen = True
         for j in range(n):
             if pen[j] == 0.0 and x[j] < lb - 1e-6:
                 pen[j] = 1e4 * big
@@ -154,11 +160,157 @@ def lat_solve(ab, r, c0, lb, ub, ld_prior):
     rx = 0.0
     for j in range(n):
         rx += r[j] * x[j]
-    cf, ok = band_chol(ab)
+    if any_pen:
+        cf, ok = band_chol(ab)
     ld = 0.0
     for j in range(n):
         ld += math.log(cf[0, j])
     return x, q - 2.0 * rx + c0 + 2.0 * ld - ld_prior
+
+
+@njit(cache=True)
+def hmm_batch(e0, e1, p_in, p_stay):
+    """Exact O(C*n) sequential forward-backward for two-state chains (0=ok, 1=fault) starting in state 0.
+    e0, e1: (C, n) float64 log emissions -> (log Z (C,), P(state=1) (C, n))."""
+    C, n = e0.shape
+    lz = np.zeros(C)
+    post = np.zeros((C, n))
+    if n == 0:
+        return lz, post
+    t00 = 1.0 - p_in
+    t01 = p_in
+    t10 = 1.0 - p_stay
+    t11 = p_stay
+    a0 = np.empty(n)
+    a1 = np.empty(n)
+    for c in range(C):
+        # Forward pass (starting in state 0 at i=0)
+        m = e0[c, 0]
+        a0[0] = 1.0
+        a1[0] = 0.0
+        ll = m
+        for i in range(1, n):
+            v0 = e0[c, i]
+            v1 = e1[c, i]
+            mi = v0 if v0 >= v1 else v1
+            E0 = math.exp(v0 - mi)
+            E1 = math.exp(v1 - mi)
+            p0 = a0[i - 1]
+            p1 = a1[i - 1]
+            n0 = (p0 * t00 + p1 * t10) * E0
+            n1 = (p0 * t01 + p1 * t11) * E1
+            s = n0 + n1
+            if s < 1e-300:
+                s = 1e-300
+            a0[i] = n0 / s
+            a1[i] = n1 / s
+            ll += mi + math.log(s)
+        lz[c] = ll
+        # Backward pass (normalised per step so scales cancel in posterior)
+        b0 = 1.0
+        b1 = 1.0
+        w0 = a0[n - 1]
+        w1 = a1[n - 1]
+        ws = w0 + w1
+        post[c, n - 1] = w1 / ws if ws > 1e-300 else 0.0
+        for i in range(n - 2, -1, -1):
+            v0 = e0[c, i + 1]
+            v1 = e1[c, i + 1]
+            mi = v0 if v0 >= v1 else v1
+            E0 = math.exp(v0 - mi)
+            E1 = math.exp(v1 - mi)
+            nb0 = t00 * E0 * b0 + t01 * E1 * b1
+            nb1 = t10 * E0 * b0 + t11 * E1 * b1
+            s = nb0 + nb1
+            if s < 1e-300:
+                s = 1e-300
+            b0 = nb0 / s
+            b1 = nb1 / s
+            w0 = a0[i] * b0
+            w1 = a1[i] * b1
+            ws = w0 + w1
+            p = w1 / ws if ws > 1e-300 else 0.0
+            if p < 0.0:
+                p = 0.0
+            elif p > 1.0:
+                p = 1.0
+            post[c, i] = p
+    return lz, post
+
+
+@njit(cache=True)
+def hmm_ragged_e1(e1, offs, p_in, p_stay):
+    """Variable-length two-state chains with e0 == 0 everywhere, stored flat with CSR offsets ``offs`` (C + 1,).
+    Avoids padding short chains to max length. -> (total log Z, P(state=1) per flat element)."""
+    C = offs.shape[0] - 1
+    N = e1.shape[0]
+    post = np.zeros(N)
+    total_lz = 0.0
+    if C == 0 or N == 0:
+        return total_lz, post
+    t00 = 1.0 - p_in
+    t01 = p_in
+    t10 = 1.0 - p_stay
+    t11 = p_stay
+    max_len = 0
+    for c in range(C):
+        ln = offs[c + 1] - offs[c]
+        if ln > max_len:
+            max_len = ln
+    a0 = np.empty(max_len)
+    a1 = np.empty(max_len)
+    for c in range(C):
+        s0 = offs[c]
+        ln = offs[c + 1] - s0
+        if ln <= 0:
+            continue
+        a0[0] = 1.0
+        a1[0] = 0.0
+        ll = 0.0
+        for i in range(1, ln):
+            v1 = e1[s0 + i]
+            mi = 0.0 if v1 <= 0.0 else v1
+            E0 = math.exp(-mi)
+            E1 = math.exp(v1 - mi)
+            p0 = a0[i - 1]
+            p1 = a1[i - 1]
+            n0 = (p0 * t00 + p1 * t10) * E0
+            n1 = (p0 * t01 + p1 * t11) * E1
+            s = n0 + n1
+            if s < 1e-300:
+                s = 1e-300
+            a0[i] = n0 / s
+            a1[i] = n1 / s
+            ll += mi + math.log(s)
+        total_lz += ll
+        b0 = 1.0
+        b1 = 1.0
+        w0 = a0[ln - 1]
+        w1 = a1[ln - 1]
+        ws = w0 + w1
+        post[s0 + ln - 1] = w1 / ws if ws > 1e-300 else 0.0
+        for i in range(ln - 2, -1, -1):
+            v1 = e1[s0 + i + 1]
+            mi = 0.0 if v1 <= 0.0 else v1
+            E0 = math.exp(-mi)
+            E1 = math.exp(v1 - mi)
+            nb0 = t00 * E0 * b0 + t01 * E1 * b1
+            nb1 = t10 * E0 * b0 + t11 * E1 * b1
+            s = nb0 + nb1
+            if s < 1e-300:
+                s = 1e-300
+            b0 = nb0 / s
+            b1 = nb1 / s
+            w0 = a0[i] * b0
+            w1 = a1[i] * b1
+            ws = w0 + w1
+            p = w1 / ws if ws > 1e-300 else 0.0
+            if p < 0.0:
+                p = 0.0
+            elif p > 1.0:
+                p = 1.0
+            post[s0 + i] = p
+    return total_lz, post
 
 
 @njit(cache=True)
@@ -187,109 +339,218 @@ def view(Sr, Lr, sdSr, sdLr, k, w, A, x0, x1, y0, y1, view_px):
 
 
 @njit(cache=True)
-def _cov(W, p0, p1, w0, P, Q):
-    out = np.empty((P.shape[0], Q.shape[0]))
-    for i in range(P.shape[0]):
-        wp, a0, a1 = w0[P[i]], p0[P[i]], p1[P[i]]
-        for j in range(Q.shape[0]):
-            wq, b0, b1 = w0[Q[j]], p0[Q[j]], p1[Q[j]]
-            out[i, j] = ((1 - wp) * (1 - wq) * W[a0, b0] + (1 - wp) * wq * W[a0, b1] + wp * (1 - wq) * W[a1, b0]
-                         + wp * wq * W[a1, b1])
-    return out
-
-
-@njit(cache=True)
-def _chol(M):
-    """Dense lower Cholesky; (L, ok)."""
-    n = M.shape[0]
-    L = np.zeros((n, n))
+def _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc):
+    """In-place band Cholesky + solve -> (dJ, ok). Clamps diagonal floor to 1e-12."""
+    n = ab.shape[1]
     for j in range(n):
-        d = M[j, j]
-        for k in range(j):
-            d -= L[j, k] * L[j, k]
+        if ab[0, j] < 1e-12:
+            ab[0, j] = 1e-12
+    ld = 0.0
+    for j in range(n):
+        d = ab[0, j]
+        if j >= 1:
+            d -= c[1, j - 1] * c[1, j - 1]
+        if j >= 2:
+            d -= c[2, j - 2] * c[2, j - 2]
         if d <= 0.0:
-            return L, False
-        L[j, j] = math.sqrt(d)
-        for i in range(j + 1, n):
-            v = M[i, j]
-            for k in range(j):
-                v -= L[i, k] * L[j, k]
-            L[i, j] = v / L[j, j]
-    return L, True
+            return 0.0, False
+        s = math.sqrt(d)
+        c[0, j] = s
+        ld += math.log(s)
+        if j + 1 < n:
+            v = ab[1, j]
+            if j >= 1:
+                v -= c[2, j - 1] * c[1, j - 1]
+            c[1, j] = v / s
+        if j + 2 < n:
+            c[2, j] = ab[2, j] / s
+    for j in range(n):
+        v = r[j]
+        if j >= 1:
+            v -= c[1, j - 1] * z[j - 1]
+        if j >= 2:
+            v -= c[2, j - 2] * z[j - 2]
+        z[j] = v / c[0, j]
+    rx = 0.0
+    for j in range(n - 1, -1, -1):
+        v = z[j]
+        if j + 1 < n:
+            v -= c[1, j] * x[j + 1]
+        if j + 2 < n:
+            v -= c[2, j] * x[j + 2]
+        xj = v / c[0, j]
+        x[j] = xj
+        rx += r[j] * xj
+    return dc - rx + q0 + 2.0 * ld - ld0, True
 
 
 @njit(cache=True)
-def _fwd(L, b):
-    """Solve L x = b (b: n x c)."""
-    n, c = b.shape
-    x = np.empty((n, c))
-    for col in range(c):
-        for i in range(n):
-            v = b[i, col]
-            for k in range(i):
-                v -= L[i, k] * x[k, col]
-            x[i, col] = v / L[i, i]
-    return x
+def _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, sign):
+    dc = 0.0
+    for i in range(i0, i1):
+        k = ch_k[i]
+        w = ch_w[i]
+        inv_sd = ch_inv_sd[i]
+        y = ch_y[i]
+        a = (1.0 - w) * inv_sd
+        b = w * inv_sd
+        ab[0, k] += sign * a * a
+        ab[0, k + 1] += sign * b * b
+        ab[1, k] += sign * a * b
+        ys = y * inv_sd
+        r[k] += sign * a * ys
+        r[k + 1] += sign * b * ys
+        dc += sign * ys * ys
+    return dc
 
 
 @njit(cache=True)
-def refit_group(W, p0, p1, w0, y, R, mu, rm, ix, inf):
-    """kin_costs' one-horse refit for one conflict group (core._refit_block): rm the removed chunks, ix (G, m) the
-    scored segments' chunks -> (costs (G,), ok); ok False when the downdate's matrix is not positive definite."""
-    r = rm.shape[0]
-    G, m = ix.shape
-    sr = np.sqrt(R[rm])
-    Crr = _cov(W, p0, p1, w0, rm, rm)
-    Sm = np.empty((r, r))
-    for i in range(r):
-        for j in range(r):
-            Sm[i, j] = (1.0 if i == j else 0.0) - Crr[i, j] / sr[i] / sr[j]
-    for i in range(r):
-        for j in range(i):
-            v = 0.5 * (Sm[i, j] + Sm[j, i])
-            Sm[i, j] = v
-            Sm[j, i] = v
-    cS, ok = _chol(Sm)
-    out = np.full(G, inf)
-    if not ok:
-        return out, False
-    b = np.empty((r, 1))
-    for i in range(r):
-        b[i, 0] = (y[rm[i]] - mu[rm[i]]) / sr[i]
-    t2 = _fwd(cS, b)[:, 0]
-    flat = ix.ravel()
-    Cfr = _cov(W, p0, p1, w0, flat, rm)
-    B = np.empty((r, flat.shape[0]))
-    for i in range(r):
-        for j in range(flat.shape[0]):
-            B[i, j] = Cfr[j, i] / sr[i]
-    T = _fwd(cS, B)  # r x G m
-    for g in range(G):
-        idx = ix[g]
-        C = _cov(W, p0, p1, w0, idx, idx)
-        for a in range(m):
-            for c in range(m):
-                v = 0.0
-                for q in range(r):
-                    v += T[q, g * m + a] * T[q, g * m + c]
-                C[a, c] += v
-        P = np.empty((m, m))
-        for a in range(m):
-            for c in range(m):
-                P[a, c] = 0.5 * (C[a, c] + C[c, a])
-            P[a, a] += R[idx[a]]
-        res = np.empty((m, 1))
-        for a in range(m):
-            v = 0.0
-            for q in range(r):
-                v += T[q, g * m + a] * t2[q]
-            res[a, 0] = y[idx[a]] - (mu[idx[a]] - v)
-        cp, okg = _chol(P)
-        if not okg:
-            continue
-        z = _fwd(cp, res)[:, 0]
-        val = 0.0
-        for a in range(m):
-            val += z[a] * z[a] + 2.0 * math.log(cp[a, a]) - math.log(R[idx[a]])
-        out[g] = val
-    return out, True
+def kin_costs_coord(A_all, X_all, ch_offs, ch_k, ch_w, ch_y, ch_inv_sd, seg_lo, seg_hi, lab, forbid, out):
+    """Exact O(n) bandwidth-2 block predictive costs for one coordinate, accumulated into ``out`` (S x H).
+
+    By the matrix determinant lemma and Woodbury identity, adding/removing a segment's chunks on the
+    bandwidth-2 marginal precision band A_h equals the exact dense block predictive -2 log-likelihood ratio.
+    """
+    H = A_all.shape[0]
+    n = A_all.shape[2]
+    S = seg_lo.shape[0]
+    ab = np.empty((3, n))
+    c = np.zeros((3, n))
+    r0 = np.empty(n)
+    r = np.empty(n)
+    z = np.empty(n)
+    x = np.empty(n)
+    ab_d = np.empty((3, n))
+    r_d = np.empty(n)
+    own = np.empty(S, np.int64)
+    ov = np.empty(S, np.int64)
+
+    for h in range(H):
+        Ah = A_all[h]
+        Xh = X_all[h]
+        # r0 = Ah @ Xh, q0 = Xh @ r0, ld0 = log det Ah
+        q0 = 0.0
+        for j in range(n):
+            v = Ah[0, j] * Xh[j]
+            if j >= 1:
+                v += Ah[1, j - 1] * Xh[j - 1]
+            if j + 1 < n:
+                v += Ah[1, j] * Xh[j + 1]
+            if j >= 2:
+                v += Ah[2, j - 2] * Xh[j - 2]
+            if j + 2 < n:
+                v += Ah[2, j] * Xh[j + 2]
+            r0[j] = v
+            q0 += Xh[j] * v
+        # Cholesky of Ah for ld0
+        ld0 = 0.0
+        for j in range(n):
+            d = Ah[0, j]
+            if j >= 1:
+                d -= c[1, j - 1] * c[1, j - 1]
+            if j >= 2:
+                d -= c[2, j - 2] * c[2, j - 2]
+            s = math.sqrt(d if d > 1e-30 else 1e-30)
+            c[0, j] = s
+            ld0 += 2.0 * math.log(s)
+            if j + 1 < n:
+                v = Ah[1, j]
+                if j >= 1:
+                    v -= c[2, j - 1] * c[1, j - 1]
+                c[1, j] = v / s
+            if j + 2 < n:
+                c[2, j] = Ah[2, j] / s
+
+        n_own = 0
+        for k in range(S):
+            if lab[k] == h and ch_offs[k + 1] > ch_offs[k]:
+                own[n_own] = k
+                n_own += 1
+
+        for k in range(S):
+            i0 = ch_offs[k]
+            i1 = ch_offs[k + 1]
+            if i1 <= i0 or forbid[k, h]:
+                continue
+            if lab[k] == h:
+                # Leave segment k out for its owner
+                for row in range(3):
+                    for j in range(n):
+                        ab[row, j] = Ah[row, j]
+                for j in range(n):
+                    r[j] = r0[j]
+                dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, -1.0)
+                val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
+                if ok:
+                    out[k, h] += -val
+                else:
+                    # Fallback if downdate hits boundary: tiny ridge
+                    for j in range(n):
+                        ab[0, j] += 1e-6
+                    val2, ok2 = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
+                    if ok2:
+                        out[k, h] += -val2
+            else:
+                # Find h's owned segments overlapping segment k
+                lo_k = seg_lo[k]
+                hi_k = seg_hi[k]
+                n_ov = 0
+                for idx_o in range(n_own):
+                    jo = own[idx_o]
+                    if seg_lo[jo] <= hi_k and seg_hi[jo] >= lo_k:
+                        ov[n_ov] = jo
+                        n_ov += 1
+                if n_ov == 0:
+                    for row in range(3):
+                        for j in range(n):
+                            ab[row, j] = Ah[row, j]
+                    for j in range(n):
+                        r[j] = r0[j]
+                    dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
+                    val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
+                    if ok:
+                        out[k, h] += val
+                else:
+                    # Downdate overlapping owned segments, then score k against the downdated posterior
+                    for row in range(3):
+                        for j in range(n):
+                            ab_d[row, j] = Ah[row, j]
+                    for j in range(n):
+                        r_d[j] = r0[j]
+                    dc_d = 0.0
+                    for idx_o in range(n_ov):
+                        jo = ov[idx_o]
+                        dc_d += _add_seg_chunks(ab_d, r_d, ch_k, ch_w, ch_y, ch_inv_sd, ch_offs[jo], ch_offs[jo + 1], -1.0)
+                    d_o, ok_o = _band_delta_inplace(ab_d, r_d, c, z, x, q0, ld0, dc_d)
+                    if ok_o:
+                        for row in range(3):
+                            for j in range(n):
+                                ab[row, j] = ab_d[row, j]
+                        for j in range(n):
+                            r[j] = r_d[j]
+                        dc_both = dc_d + _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
+                        d_both, ok_b = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc_both)
+                        if ok_b:
+                            out[k, h] += d_both - d_o
+                        else:
+                            # Fallback: score without downdate
+                            for row in range(3):
+                                for j in range(n):
+                                    ab[row, j] = Ah[row, j]
+                            for j in range(n):
+                                r[j] = r0[j]
+                            dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
+                            val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
+                            if ok:
+                                out[k, h] += val
+                    else:
+                        # Fallback if downdate is non-PD: score against full posterior
+                        for row in range(3):
+                            for j in range(n):
+                                ab[row, j] = Ah[row, j]
+                        for j in range(n):
+                            r[j] = r0[j]
+                        dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
+                        val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
+                        if ok:
+                            out[k, h] += val

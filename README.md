@@ -86,14 +86,16 @@ src/hkjc/recon/   race info + videos -> paths
     appearance.py silk render: learned avatar appearance per detection (appearance.npz) and its cost in J
     silkmap.py    learned official-silk -> render-silk appearance map (circle render's silk evidence)
     finishcam.py  finish-line camera: cloth OCR, order + spatial gaps, finish identity
-    core.py       identify / fuse_video / fuse_final: labels and paths from one objective (segments, list
-                  order facts, physics prior; MILP starts, refit-scored moves, probability output)
-    nbk.py        Numba kernels for the core's hot loops
+    core/         identify / fuse_video / fuse_final subpackage: constants, evidence, orders, state,
+                  assignment, moves, solver (re-exported via hkjc.recon.core)
+    calibration.py lateral-to-metres mapping, shared metric bias, and local C1 finish re-timing
+    nbk.py        Numba kernels for the core's hot loops (band Cholesky, O(n) kin_costs, HMM fault chains)
     fusion.py     path and observation containers, the physics prior
-    contract.py   output contract: flag, uncertainty, lane and box-in columns, contract.json
+    contract.py   output contract: path quality flags (valid, pos_ok, recon_ok), calibrated uncertainty, contract.json
     validate.py   fixed gates on the video-only paths vs the full official record
     audit.py      label-free consistency invariants of a reconstruction (audit.json)
 docs/RECON.md     architecture: stages, artifacts, mask and held-out evaluation, gates, environment, known limitations
+docs/GOVERNANCE.md release governance protocol and passing bar for downstream modelling R&D
 docs/HKJC_*.md    HKJC data sources and track specifications
 models/           detector and render-appearance weights (git-ignored)
 ```

@@ -81,11 +81,17 @@ def rec_batch(crops, scale: int = 3) -> list[tuple[str, float]]:
 
     if not crops:
         return []
-    ups = [cv2.resize(c, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) for c in crops]
+    out = [("", 0.0)] * len(crops)
+    valid = [i for i, c in enumerate(crops) if c is not None and c.size > 0]
+    if not valid:
+        return out
+    ups = [cv2.resize(crops[i], None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) for i in valid]
     rec = _engine().text_rec
     rec.rec_batch_num = 32
     res, _ = rec(ups)
-    return [(str(t), float(c)) for t, c in res]
+    for i, (t, c) in zip(valid, res):
+        out[i] = (str(t), float(c))
+    return out
 
 
 def _parse_clock(txt, _conf=1.0) -> float | None:
@@ -151,7 +157,7 @@ def read_render_hud_cached(cache, *, n_field: int = 14, n_slots: int = 8, clock_
         if n % clock_every == 0:
             clock_at.append(n)
             clock_crops.append(np.asarray(cache.clock[n]))
-        odo_crops.append(p[oy0 - y0 : oy1 - y0, ox0 - x0 : ox1 - x0].copy())
+        odo_crops.append(p[max(0, oy0 - y0) : max(0, oy1 - y0), max(0, ox0 - x0) : max(0, ox1 - x0)].copy())
         row = None if legend_rows is None else legend_rows.get(int(i))
         leg_crops.append(_legend_slot_crops(p, n_slots, row) if n_slots > 0 else [])
     clock = np.full(len(frames), np.nan)
@@ -163,7 +169,7 @@ def read_render_hud_cached(cache, *, n_field: int = 14, n_slots: int = 8, clock_
     m = min(8, n_slots)  # crops per legend read; unshown slots stay 0
     rows = [[i, clock[n], np.nan if odo[n] is None else odo[n]] for n, i in enumerate(frames)]
     leg = [[i, *_parse_legend(flat[m * n : m * n + m], n_field)] for n, i in enumerate(frames)]
-    return np.array(rows), np.array(leg)
+    return np.array(rows, float).reshape(-1, 3), np.array(leg, int).reshape(-1, 9)
 
 
 def read_clock_located(path, frames, *, box=AVV_CLOCK, shifts=CLOCK_SHIFTS):

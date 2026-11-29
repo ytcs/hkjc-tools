@@ -255,15 +255,31 @@ def _cnn_torch(head, imgs_bgr96):
     return np.concatenate(out) if out else np.zeros((0, 1536), np.float16)
 
 
+_OV_CACHE: dict = {}
+
+
 def _cnn_openvino(head, threads):
     """(n, 96, 96, 3) BGR uint8 -> (n, 1536) float16 through the ResNet graph compiled by OpenVINO (CPU, f32, fixed
-    batches of BATCH)."""
+    batches of BATCH). Cached in-process and persisted as OpenVINO IR under MODEL_DIR."""
     import openvino as ov
     import torch
 
-    om = ov.convert_model(head, example_input=torch.zeros(BATCH, 3, 96, 96))
-    net = ov.Core().compile_model(om, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "INFERENCE_NUM_THREADS": str(threads),
-                                              "ENABLE_CPU_PINNING": False})
+    key = int(threads)
+    net = _OV_CACHE.get(key)
+    if net is None:
+        ir_xml = MODEL_DIR / f"resnet18_b{BATCH}.xml"
+        core = ov.Core()
+        if ir_xml.exists() and ir_xml.with_suffix(".bin").exists():
+            om = core.read_model(str(ir_xml))
+        else:
+            om = ov.convert_model(head, example_input=torch.zeros(BATCH, 3, 96, 96))
+            try:
+                ov.save_model(om, str(ir_xml))
+            except OSError:
+                pass
+        net = core.compile_model(om, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "INFERENCE_NUM_THREADS": str(threads),
+                                             "ENABLE_CPU_PINNING": False})
+        _OV_CACHE[key] = net
 
     def run(imgs):
         out = []

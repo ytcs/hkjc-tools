@@ -92,8 +92,9 @@ def solve_linear(
     u = None
     # residual / A_j = G_j^-1(G_i x) - S x (frame-j px); A_j is taken from the previous round
     Aj_prev = np.abs(pg.G[Jn, 0, 0] + 1j * pg.G[Jn, 1, 0])
+    sqrt_W = np.sqrt(np.maximum(W, 0.0))
     for _ in range(iters):
-        wr = np.repeat(W / np.maximum(Aj_prev, 1e-6), nP) * np.sqrt(w_rob)
+        wr = np.repeat(sqrt_W / np.maximum(Aj_prev, 1e-6), nP) * np.sqrt(w_rob)
         Mw = M.multiply(wr[:, None]).tocsc()
         # complex normal equations -> real 2x system
         N = (Mw.conj().T @ Mw).tocsc()
@@ -103,9 +104,9 @@ def solve_linear(
         # ~500 px -> diag ~1e6, B rows ~1e1), negligible wherever there is data
         dg = N.diagonal().real
         isA = np.r_[np.arange(2 * K)[free] < K]
-        pri = np.where(
-            isA, lam * np.median(dg[isA]) if isA.any() else 0.0, lam * np.median(dg[~isA])
-        )
+        medA = float(np.median(dg[isA])) if isA.any() else 0.0
+        medB = float(np.median(dg[~isA])) if (~isA).any() else 0.0
+        pri = np.where(isA, lam * medA, lam * medB)
         N = N + diags(pri)
         b = b + pri * u0[free]
         Nr = bmat([[N.real, -N.imag], [N.imag, N.real]]).tocsc()
@@ -114,7 +115,7 @@ def solve_linear(
         full_u = known.copy()
         full_u[free] = un
         Aj_prev = np.abs(full_u[Jn])
-        r = np.abs(M @ un - rhs0) * np.repeat(W / np.maximum(Aj_prev, 1e-6), nP)  # frame-j px
+        r = np.abs(M @ un - rhs0) / np.repeat(np.maximum(Aj_prev, 1e-6), nP)  # unweighted frame-j px
         w_rob = np.where(r <= huber, 1.0, huber / np.maximum(r, 1e-12))
         if u is not None and np.max(np.abs(un - u)) < tol:
             u = un

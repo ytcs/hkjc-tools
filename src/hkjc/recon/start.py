@@ -75,10 +75,13 @@ def onset(G, lo, hi, *, w=8, rel_min=0.25, abs_min=0.01, persist=0.7, plen=40, s
     d = D[:, s]
     pre, post = np.median(d[bi - w : bi]), np.median(d[bi + 2 : bi + 2 + w])
     thr = pre - 0.25 * (pre - post)
-    j = bi - w
+    j = max(1, bi - w)
     while j < len(d) - 1 and d[j] >= thr:
         j += 1
-    return float(j - 1 + (d[j - 1] - thr) / max(d[j - 1] - d[j], 1e-9))
+    if d[j] >= thr or d[j - 1] <= d[j]:
+        return float(j)
+    frac = np.clip((d[j - 1] - thr) / (d[j - 1] - d[j]), 0.0, 1.0)
+    return float(j - 1 + frac)
 
 
 def lag(path, clock0: float, venue: str) -> dict:

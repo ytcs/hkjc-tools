@@ -64,15 +64,23 @@ def paint_lines(film, *, min_len=300):
 OV_MODEL = "models/coco_yolov8x_544x960_openvino_model"
 
 
+_DETECTOR_CACHE = None
+
+
 def _detector():
     """-> (model, predict kwargs): torch on CPU (the exact references) unless ``HKJC_FILM_DEVICE``
-    (else ``HKJC_DEVICE``) is ``intel:<device>`` (``_openvino_fp32``)."""
+    (else ``HKJC_DEVICE``) is ``intel:<device>`` (``_openvino_fp32``). Cached in-process."""
+    global _DETECTOR_CACHE
     from ultralytics import YOLO
 
     dev = os.environ.get("HKJC_FILM_DEVICE") or os.environ.get("HKJC_DEVICE", "cpu")
-    if dev.startswith("intel:"):
-        return _openvino_fp32(dev)
-    return YOLO("models/coco_yolov8x.pt"), dict(imgsz=960, device=dev if dev != "cpu" else None)
+    if _DETECTOR_CACHE is not None and _DETECTOR_CACHE[0] == dev:
+        return _DETECTOR_CACHE[1]
+    val = _openvino_fp32(dev) if dev.startswith("intel:") else (
+        YOLO("models/coco_yolov8x.pt"), dict(imgsz=960, device=dev if dev != "cpu" else None)
+    )
+    _DETECTOR_CACHE = (dev, val)
+    return val
 
 
 def _openvino_fp32(dev):
@@ -259,9 +267,11 @@ def crossings(video, hud_rows, t_last, *, span_s=26.0, fps=25.0, max_marker=None
     """Leader crossings of the painted markers -> {marker_m: race-clock s}. ``hud_rows`` = the HUD
     stage rows (frame, clock, odometer); ``t_last`` = approximate race-clock time of the finish."""
     ok = ~np.isnan(hud_rows[:, 1])
-    f0 = float(np.median(hud_rows[ok, 0] - fps * hud_rows[ok, 1]))
     hf, ho = hud_rows[:, 0], hud_rows[:, 2]
     g = np.isfinite(ho)
+    if not ok.any() or not g.any():
+        return {}
+    f0 = float(np.median(hud_rows[ok, 0] - fps * hud_rows[ok, 1]))
     hf, ho = hf[g], ho[g]
 
     def odo_at(f):
@@ -273,15 +283,17 @@ def crossings(video, hud_rows, t_last, *, span_s=26.0, fps=25.0, max_marker=None
 
 
 def _speed_consistent(got, vmin=12.0, vmax=22.0):
-    """Drop crossings whose implied speeds to BOTH neighbours are implausible (spurious lines)."""
+    """Drop crossings whose implied speeds to BOTH neighbours are implausible (spurious lines).
+    Enforces forward travel order (smaller distance-to-go crossed strictly later in time)."""
     mk = sorted(got, reverse=True)
     keep = dict(got)
     for i, m in enumerate(mk):
         bad = []
         for j in (i - 1, i + 1):
             if 0 <= j < len(mk):
-                dt = abs(got[m] - got[mk[j]])
-                v = abs(m - mk[j]) / dt if dt > 0 else np.inf
+                dm = m - mk[j]  # > 0 when m is earlier (larger d) than mk[j]
+                dt = got[mk[j]] - got[m] if dm > 0 else got[m] - got[mk[j]]
+                v = abs(dm) / dt if dt > 0 else np.inf
                 bad.append(not (vmin <= v <= vmax))
         if bad and all(bad):
             keep.pop(m)

@@ -37,6 +37,7 @@ import numpy as np
 from dataclasses import replace
 
 from . import (
+    calibration as _cal,
     detect as _detect,
     film,
     finishcam,
@@ -705,9 +706,19 @@ class RaceRun:
 
     def hud(self):
         circle = self.render_style() == "circle"  # no legend strip: its slots are not read
+        cache = self.cache()
+        lrows = None
+        if not circle:
+            lrows = self._lrows()
+            if lrows is None:
+                # hud runs in the background alongside features before feats.npz exists: compute the same
+                # race-level stabilised legend row directly so fresh runs and re-runs are identical
+                scan = [video.legend_scan(p) for _i, p in cache]
+                st = video.stable_legend_rows([r for r, _f in scan], [f for _r, f in scan])
+                lrows = {int(f): int(r) for f, r in zip(cache.idx.tolist(), st.tolist())}
         rows, leg = ocr.read_render_hud_cached(
-            self.cache(), n_field=max(14, self.info.n), n_slots=0 if circle else min(8, self.info.n),
-            legend_rows=None if circle else self._lrows(),  # the features stage's stabilised legend rows
+            cache, n_field=max(14, self.info.n), n_slots=0 if circle else min(8, self.info.n),
+            legend_rows=lrows,
         )
         if np.isfinite(rows[:, 1]).sum() < self.HEALTH_CLOCK_READS:
             # the fixed crop missed the clock (a sponsor box above it moves it down): locate it in the video,
@@ -1179,7 +1190,12 @@ class RaceRun:
             from . import appearance
 
             app = appearance.load(self.p("appearance.npz"), self.p("dets.npz"))
-            ev.silk_cost = appearance.costs(app, T["det_idx"], ev.seg, ev.n_seg, ev.horses, ev.p_horse, members)
+            raw_silk = appearance.costs(app, T["det_idx"], ev.seg, ev.n_seg, ev.horses, ev.p_horse, members)
+            # Match J's 2 Hz chunk scale while capping per segment below clutter cost so silk never pushes
+            # a real horse into clutter
+            nd = np.bincount(ev.seg, minlength=ev.n_seg).astype(float)
+            cap = 0.35 * core.CLUTTER * nd[:, None]
+            ev.silk_cost = np.minimum(10.0 * raw_silk, cap)
         return ev
 
     NUMBER_CONF = 0.6  # minimum OCR confidence of a disc number read
@@ -1486,19 +1502,14 @@ class RaceRun:
             P.write_parquet(fp)
 
     def _contract_columns(self, P, paths, anchors):
-        """The contract columns (``contract``) appended to the final paths ``P``; writes contract.json."""
+        """Path-quality flags and calibrated error decomposition appended to final paths ``P``; writes contract.json."""
         import polars as pl
 
         from . import contract as ct
 
         stretches, _rows = ct.flag_stretches(self, P)
-        free = ct.node_free(P)
-        cols = {k: [] for k in ("valid", "free")}
-        for h, p in paths.items():
-            cols["valid"].append(ct.node_valid(stretches, h, p.t))
-            tt, fr = free[h]
-            cols["free"].append(fr[np.searchsorted(tt, np.round(p.t, 2))])
-        P = P.with_columns(**{k: pl.Series(np.concatenate(v)) for k, v in cols.items()})
+        valid_col = np.concatenate([ct.node_valid(stretches, h, p.t) for h, p in paths.items()])
+        P = P.with_columns(valid=pl.Series(valid_col))
         crossings, pos = ct.position_flag(self, P)
         P = P.with_columns(pos_ok=pl.Series(pos))
         T = np.load(self.p("tracks.npz"), allow_pickle=True)
@@ -1513,89 +1524,45 @@ class RaceRun:
             for k in unc:
                 unc[k].append(v[k])
         P = P.with_columns(**{k: pl.Series(np.concatenate(v)) for k, v in unc.items()})
-        idr, *idr_rest = ct.id_robust(self, P)
-        P = P.with_columns(id_robust=pl.Series(idr))
         seg = self.lat_m_segment(P["d"].to_numpy(), P["t"].to_numpy(), self.render_t0())
         d_ = P["d"].to_numpy()
         err = ct.lat_m_err(self.info.venue, seg, P["sd_lat_m"].to_numpy(), P["lat_m"].to_numpy() - self.LAT_MAP[0],
                            d_ - self.info.geometry.home_straight(self.info.course))  # provisional (contract.LAT_M_ERR)
         P = P.with_columns(**{k: pl.Series(v) for k, v in err.items()})
-        lane, lane_used = ct.lane_columns(P["t"].to_numpy(), d_, P["lat"].to_numpy(), P["sd_lat"].to_numpy(), seg,
-                                          self.info.venue, self.info.date)
-        P = P.with_columns(lane_units=pl.Series(lane["lane_units"]),
-                           lane=pl.Series(lane["lane"]).fill_nan(None).cast(pl.Int8))
-        box = ct.box_columns(P["horse_no"].to_numpy(), P["t"].to_numpy(), P["s"].to_numpy(), d_, P["lat"].to_numpy(),
-                             lane["lane_units"], seg, lane_used)
-        P = P.with_columns(enclosed=pl.Series(box["enclosed"]), boxed_in=pl.Series(box["boxed_in"]),
-                           enclosed_late=pl.Series(box["enclosed_late"]))
-        lane_desc = ct.describe_lane(lane_used, ct.lane_period(self.info.date))
+        quality = ct.recon_quality(Lf, T["rows"][:, 0], crossings)
         with self.out("contract.json") as fp:
-            fp.write_text(json.dumps(ct.describe(stretches, ct.frozen_windows(self), crossings, anchors, idr_rest,
-                                                 lane=lane_desc, box=ct.describe_box()), indent=1, default=float))
+            fp.write_text(json.dumps(ct.describe(stretches, ct.frozen_windows(self), crossings, anchors,
+                                                 quality=quality), indent=1, default=float))
         return P
 
-    # Lateral in metres. The render spreads the field laterally (RECON 7), more in the compact field
-    # before the home turn than in the fanned-out home straight. One map, continuous in the distance to go d, for both
-    # venues and both drone-era render styles: true = a + b(x) x render lateral, x = d - home straight length,
-    # b = LAT_MAP's b at x <= LAT_RAMP[0], LAT_B_FAR at x >= LAT_RAMP[1], linear between. In the home straight it is the
-    # Sha Tin home-straight map.
-    LAT_MAP = (-0.019562873395157165, 0.645046455287541)
-    LAT_B_FAR = 0.5390915106662988
-    LAT_RAMP = (0.0, 400.0)
-    # segments (venue, render style) where the map passed its drone test; lat_m is NaN in every other segment
-    LAT_M_SEGMENTS = {
-        ("ST", "disc"): ("straight", "bend", "home"),
-        ("ST", "silk"): ("start", "straight", "bend", "home"),
-        ("HV", "disc"): ("start", "straight"),
-        ("HV", "silk"): ("straight", "bend"),
-    }
-    LAT_M_START = 6.0  # s after the first render frame: the start segment
-    # race dates the map applies to: drone feeds from 2026-01-07 to the end of the 2026/27 season (the drone test's
-    # population ends 2026-11-23; later races are assumed to share the disc render). Disc from 2026-09-01, silk before.
-    LAT_M_DATES = ("20260107", "20270731")
-    LAT_M_DISC_FROM = "20260901"
+    # Lateral-to-metres calibration (delegated to recon.calibration)
+    LAT_MAP = _cal.LAT_MAP
+    LAT_B_FAR = _cal.LAT_B_FAR
+    LAT_RAMP = _cal.LAT_RAMP
+    LAT_M_SEGMENTS = _cal.LAT_M_SEGMENTS
+    LAT_M_START = _cal.LAT_M_START
+    LAT_M_DATES = _cal.LAT_M_DATES
+    LAT_M_DISC_FROM = _cal.LAT_M_DISC_FROM
 
     def lat_b(self, d) -> np.ndarray:
         """The map's slope b at distance-to-go ``d`` (continuous, piecewise linear in d)."""
-        x = np.asarray(d, float) - self.info.geometry.home_straight(self.info.course)
-        x0, x1 = self.LAT_RAMP
-        w = np.clip((x1 - x) / (x1 - x0), 0.0, 1.0)
-        bh, bf = self.LAT_MAP[1], self.LAT_B_FAR
-        return np.where(w >= 1.0, bh, np.where(w <= 0.0, bf, bf + (bh - bf) * w))  # the end values exactly
+        return _cal.lat_b(d, self.info.geometry.home_straight(self.info.course))
 
     def lat_m_segment(self, d, t, t_r0) -> np.ndarray:
-        """Segment of each node: "start" (t_r0 <= t < t_r0 + LAT_M_START), "bend", "home" (d < home straight),
-        "straight"; "" before the first render frame (t < t_r0) or past the post (d < 0)."""
-        d, t = np.asarray(d, float), np.asarray(t, float)
-        g = self.info.geometry
-        bend = np.array([g.is_bend(v) if np.isfinite(v) else False for v in d.ravel()], bool).reshape(d.shape)
-        seg = np.where(bend, "bend", np.where(d < g.home_straight(self.info.course), "home", "straight"))
-        seg = np.where(t < t_r0 + self.LAT_M_START, "start", seg)
-        return np.where((t >= t_r0) & (d >= 0.0), seg, "")
+        """Segment of each node: 'start', 'bend', 'home', 'straight', or '' outside the race."""
+        return _cal.lat_m_segment(d, t, t_r0, self.info.geometry, self.info.course)
 
     def lat_m_scope(self, d, t, t_r0) -> np.ndarray:
-        """Nodes (distance-to-go ``d``, race time ``t``; ``t_r0`` the first render frame) where lat_m is defined: turf
-        oval (not the 1000 m straight) within LAT_M_DATES, in a segment listed in LAT_M_SEGMENTS for the venue and
-        render style."""
-        d = np.asarray(d, float)
-        info = self.info
-        lo, hi = self.LAT_M_DATES
-        if not (info.surface == "turf" and info.geometry.handedness != "straight" and lo <= info.date <= hi):
-            return np.zeros(d.shape, bool)
-        segs = self.LAT_M_SEGMENTS.get((info.venue, "disc" if info.date >= self.LAT_M_DISC_FROM else "silk"), ())
-        return np.isin(self.lat_m_segment(d, t, t_r0), list(segs))
+        """Nodes where lat_m is validated and defined."""
+        return _cal.lat_m_scope(d, t, t_r0, self.info)
 
     def render_t0(self) -> float:
         """Race time of the first render frame (tracks.npz)."""
         return float(np.load(self.p("tracks.npz"))["t"].min())
 
     def lat_metres(self, p, t_r0) -> dict:
-        """{"lat_m", "sd_lat_m"} of path ``p``: a + b(d) x lat and b(d) x sd_lat inside ``lat_m_scope``, NaN outside.
-        sd_lat_m is the mapped posterior sd only; the map's own error is in the contract columns sd_lat_m_* (fuse_final)."""
-        d = self.info.distance - p.s
-        b = self.lat_b(d)
-        m = self.lat_m_scope(d, p.t, t_r0)
-        return {"lat_m": np.where(m, self.LAT_MAP[0] + b * p.lat, np.nan), "sd_lat_m": np.where(m, b * p.sd_l, np.nan)}
+        """{'lat_m', 'sd_lat_m'} of path ``p`` inside ``lat_m_scope``, NaN outside."""
+        return _cal.lat_metres(p, t_r0, self.info)
 
     def fuse_video(self):
         """VIDEO-ONLY posterior (no official outcome data; what the gates validate): the core (``core.solve``) on the
@@ -1642,6 +1609,8 @@ class RaceRun:
         model = core.Model(ev, Lr, tg, self.info.width)
         start = tuple(x for x in start if len(x) == ev.n_seg)  # a start from other segments cannot be compared
 
+        shared_state = {}
+
         def partners(**kw):  # the final product's companion: the same solve under the mean-chunk scatter
             if product != "final":
                 return ()
@@ -1651,14 +1620,15 @@ class RaceRun:
             ev_c.ch_scat = core.mean_scatter(ev)
             model_c = core.Model(ev_c, Lr, tg, self.info.width)
             quiet = lambda *a, **k: None  # noqa: E731
-            return (core.solve(model_c, log=quiet, final=False, **kw).seg_lab,)
+            return (core.solve(model_c, log=quiet, polish=False, final=False, shared_state=shared_state, **kw).seg_lab,)
 
         vis = {h for h, tt in (self._official_clock or {}).items() if np.isfinite(tt)}
         if all(int(h) in vis or int(h) in self._nonfin for h in horses):
             # every runner's finish is an official time (or it stopped): the camera adds no observation, so the solve
             # runs once, on the evidence a pre-solve would have
             res = core.solve(model, start=start, extra_s=ex_s, extra_l=ex_l, log=self.log,
-                             final=product == "final", partners=partners(start=start, extra_s=ex_s, extra_l=ex_l))
+                             final=product == "final", partners=partners(start=start, extra_s=ex_s, extra_l=ex_l),
+                             shared_state=shared_state)
             return self._core_outputs(product, res, ev, model, horses), [], self._core_paths(res, ev, model)
         res = core.solve(model, start=start, extra_s=ex_s, extra_l=ex_l, log=self.log, polish=False)
         paths = self._core_paths(res, ev, model)
@@ -1677,7 +1647,8 @@ class RaceRun:
             self.log(f"   core ({product}): + finish camera, {len(fin)} crossings; camera - path crossing (s): {dts}")
         # the first solve's lowest alternation ends (and, for the final product, the video labelling) are starts
         kw = dict(start=(*res.ends, *start), extra_s=core.Obs.cat([ex_s, f_s]), extra_l=ex_l)
-        res = core.solve(model, log=self.log, final=product == "final", partners=partners(**kw), **kw)
+        res = core.solve(model, log=self.log, final=product == "final", partners=partners(**kw),
+                         shared_state=shared_state, **kw)
         return self._core_outputs(product, res, ev, model, horses), fin, self._core_paths(res, ev, model)
 
     def _core_outputs(self, product, res, ev, model, horses):
@@ -1742,20 +1713,15 @@ class RaceRun:
 
     @staticmethod
     def registration_shift(bias, distance, v_line) -> float:
-        """Shift (s) of the label-free finish registration's clock into fuse_final's bias-shifted render frame. The
-        registration matches the tracklets' own line crossings (render s, unshifted), while every fuse here sees render
-        s + b(s); with b(line) the bias held at the line (np.interp, flat past the last visible boundary) the shifted
-        render reaches the line -b(line)/v_line later. Without it the anchor-vs-registration check compares two frames
-        and, for |b(line)| above ~6 m, rejects the anchor for a clock 0.3-0.6 s off the render it is fused with."""
-        return -float(np.interp(distance, *bias)) / v_line
-    CLOCK_MIN_HORSES = 3
+        """Shift (s) of the label-free finish registration's clock into fuse_final's bias-shifted render frame."""
+        return _cal.registration_shift(bias, distance, v_line)
+
+    CLOCK_MIN_HORSES = _cal.CLOCK_MIN_HORSES
 
     @classmethod
     def official_clock_offset(cls, t_cam: dict, official: dict):
-        """Shift (s) putting the finish camera's crossing times ``t_cam`` {horse: s} on the official clock:
-        the median of official - camera over horses with both, or None with fewer than CLOCK_MIN_HORSES."""
-        dt = [official[h] - t for h, t in t_cam.items() if np.isfinite(official.get(h, np.nan))]
-        return float(np.median(dt)) if len(dt) >= cls.CLOCK_MIN_HORSES else None
+        """Median shift (s) putting finish-camera crossing times on the official clock, or None."""
+        return _cal.official_clock_offset(t_cam, official, min_horses=cls.CLOCK_MIN_HORSES)
 
     def fuse_final(self):
         """FINAL product: the video-only observations + the official records (draw + sectional
@@ -1811,19 +1777,19 @@ class RaceRun:
         res, _fin, pf = self._core_product("final", start=(V["seg_lab"],), extra=offi, s_shift=shift, t_end=t_end,
                                            exclude=self._nonfin)
         shape = self._shape_bias(raw_bias)
-        if shape is not raw_bias and self._evidence().n_seg == len(res.seg_lab):  # labels fixed: the last state takes
-            # the metric-line shape
-            from . import core
-
+        if shape is not raw_bias:  # labels fixed: the last state takes the metric-line shape
             ev = self._evidence()
-            st = res.state
-            sh = lambda s, g=shape: np.interp(s, *g)  # noqa: E731
-            col = {int(h): c for c, h in enumerate(ev.horses)}
-            o_s, o_l = self._core_obs(offi + self.finish_observations(pf), col)
-            model = core.Model(ev, core.list_rows(self.legend_rows(), self._tick_of_tracks(), ev.horses),
-                               st.tg, self.info.width)
-            res.state = core.evaluate(model, res.seg_lab, o_s, o_l, X0=st.S, s_shift=sh)
-            pf = self._core_paths(res, ev, model)
+            if ev.n_seg == len(res.seg_lab):
+                from . import core
+
+                st = res.state
+                sh = lambda s, g=shape: np.interp(s, *g)  # noqa: E731
+                col = {int(h): c for c, h in enumerate(ev.horses)}
+                o_s, o_l = self._core_obs(offi + self.finish_observations(pf), col)
+                model = core.Model(ev, core.list_rows(self.legend_rows(), self._tick_of_tracks(), ev.horses),
+                                   st.tg, self.info.width)
+                res.state = core.evaluate(model, res.seg_lab, o_s, o_l, X0=st.S, s_shift=sh)
+                pf = self._core_paths(res, ev, model)
         pf = self._end_at_last_label(pf)
         pf, warp = self._official_retime(pf)
         if warp:
@@ -1873,141 +1839,24 @@ class RaceRun:
         return pl_.get(h, max(pl_.values(), default=0) + 1)
 
     def _official_retime(self, paths):
-        """FINAL product: each horse crosses the line at its official finish time (photo-finish, exact). The
-        correction is LOCAL to the last section: the re-timing is the identity up to the path's own crossing of the
-        last sectional boundary before the finish, then one strictly increasing C1 segment (``_finish_warp``) moves
-        the finish crossing onto the official time without a speed jump; lateral and sd follow the same re-timing.
-        The interior official times are noisy measurements already in the fusion (OFFICIAL_INTERIOR_SD), so they
-        are not re-timed onto. Withheld finish: no re-timing. -> (paths, {horse: largest shift s})."""
-        bnd, cum = self.info.official_boundaries()
-        fin = self._official_finish()
-        D = self.info.distance
-        targets = {h: ([0.0], [c[-1]]) for h, c in cum.items() if bnd and bnd[-1] == 0.0 and np.isfinite(c[-1])}
-        for h, ft in fin.items():
-            targets.setdefault(h, ([0.0], [ft]))
-        # equal official finish times (0.01 s resolution) keep the official placing: spaced inside the interval
-        groups = {}
-        for h in fin:
-            if h in targets and targets[h][0] and targets[h][0][-1] == 0.0 and np.isfinite(targets[h][1][-1]):
-                groups.setdefault(round(targets[h][1][-1], 2), []).append(h)
-        for tie in groups.values():
-            places = sorted({self._official_place(h) for h in tie})
-            for h in tie:
-                targets[h][1][-1] += places.index(self._official_place(h)) * self.TIE_STEP
-        out, warp = {}, {}
-        for h, p in paths.items():
-            if h not in targets:
-                out[h] = p
-                continue
-            bnd_h, c = targets[h]
-            s_mono = np.maximum.accumulate(p.s)
-            kt, kw = [float(p.t[0])], [float(p.t[0])]
-            for b, tc in zip(bnd_h, c):
-                if not np.isfinite(tc) or not (s_mono[0] < D - b <= s_mono[-1]):
-                    continue
-                tp = float(np.interp(D - b, s_mono, p.t))
-                if tp > kt[-1] and tc > kw[-1]:
-                    kt.append(tp)
-                    kw.append(float(tc))
-            if len(kt) < 2:
-                out[h] = p
-                continue
-            kt, kw = np.array(kt), np.array(kw)
-            tl = float(np.interp(D - bnd[-2], s_mono, p.t)) if len(bnd) >= 2 and s_mono[0] < D - bnd[-2] else None
-            if tl is not None and tl < kt[-1] and tl < kw[-1]:
-                w = self._finish_warp(tl, kt[-1], kw[-1], p.t)
-            else:  # no last-section start on the path: one segment from the first node
-                w = self._monotone_warp(kt, kw, p.t)
-            warp[h] = float(np.max(np.abs(kw - kt)))
-            out[h] = replace(
-                p,
-                s=np.interp(p.t, w, p.s),
-                lat=np.interp(p.t, w, p.lat),
-                sd_s=np.interp(p.t, w, p.sd_s),
-                sd_l=np.interp(p.t, w, p.sd_l),
-            )
-        return out, warp
+        """Locally C1-warp each horse's last section onto its official finish time (delegated to calibration)."""
+        return _cal.official_retime(paths, self.info, self.TIE_STEP)
 
-    @staticmethod
-    def _finish_warp(tl, tf, wf, t):
-        """t -> w: the identity up to ``tl``, a cubic Hermite from (tl, tl, slope 1) to (tf, wf, slope m) with m the
-        secant (wf - tl) / (tf - tl), continued at slope m after ``tf``. C1 everywhere; strictly increasing for
-        m >= 1/3 (Fritsch-Carlson), else the start slope is clipped to 3 m."""
-        from scipy.interpolate import CubicHermiteSpline
-
-        m = (wf - tl) / (tf - tl)
-        d0 = min(1.0, 3.0 * m)
-        seg = CubicHermiteSpline([tl, tf], [tl, wf], [d0, m])(np.clip(t, tl, tf))
-        return np.where(t <= tl, t, np.where(t >= tf, wf + m * (t - tf), seg))
-
-    @staticmethod
-    def _monotone_warp(kt, kw, t):
-        """Strictly increasing C1 map t -> w through the knots (kt[i] -> kw[i], both strictly
-        increasing): cubic Hermite with Fritsch-Butland (PCHIP) interior slopes, each <= 3x the
-        adjacent secants, so every piece is strictly monotone."""
-        from scipy.interpolate import CubicHermiteSpline
-
-        h = np.diff(kt)
-        m = np.diff(kw) / h
-        d = np.empty_like(kt)
-        # ends: the adjacent section's mean rate, continued linearly outside the knots -- C1, strictly
-        # monotone, and the post-finish stretch (< ~1 s) keeps the last section's clock rate
-        d[0], d[-1] = m[0], m[-1]
-        if len(m) > 1:
-            w1, w2 = 2 * h[1:] + h[:-1], h[1:] + 2 * h[:-1]
-            d[1:-1] = (w1 + w2) / (w1 / m[:-1] + w2 / m[1:])
-        w = CubicHermiteSpline(kt, kw, d)(np.clip(t, kt[0], kt[-1]))
-        w = np.where(t < kt[0], kw[0] + d[0] * (t - kt[0]), w)
-        return np.where(t > kt[-1], kw[-1] + d[-1] * (t - kt[-1]), w)
-
-    # m: the render metric bias at the line minus at the last official boundary before it (per-style median over
-    # development races' video paths: silk +1.07; disc -0.50, within its spread of zero (sd 2.4 m), so 0); keyed by
-    # ``render_style()``
-    FINISH_STEP = {"silk": 1.07, "circle": 0.0}
+    _finish_warp = staticmethod(_cal.finish_warp)
+    _monotone_warp = staticmethod(_cal.monotone_warp)
+    FINISH_STEP = _cal.FINISH_STEP
 
     def _metric_bias(self, paths):
-        """(s at the official boundaries, shared render metric bias b there, m) or None; a boundary the
-        mask withholds sets no bias, except the line: withheld, it takes the last visible boundary's bias plus
-        ``FINISH_STEP``."""
-        from .validate import crossing
-
-        bnd, cum = self.info.official_boundaries()
-        D = self.info.distance
-        bs = []
-        for j, bd in enumerate(bnd):
-            r = []
-            for h, c in cum.items():
-                p = paths.get(h)
-                if p is None or not np.isfinite(c[j]):
-                    continue
-                d = D - p.s
-                tr = crossing(p.t, d, p.sd_s, bd)
-                if np.isfinite(tr):
-                    v = np.interp(tr, p.t[1:], np.diff(p.s) / np.diff(p.t))
-                    r.append((tr - c[j]) * v)  # path late by dt -> render s short by v*dt
-            bs.append((D - bd, float(np.median(r)) if len(r) >= 3 else np.nan))
-        fin_hidden = _line_withheld(bnd, cum)
-        bs = [(sb, b) for sb, b in bs if np.isfinite(b)]
-        if not bs:
-            return None
-        if fin_hidden:  # the line: the last visible boundary's bias plus the render's own step there
-            bs.append((float(D), bs[-1][1] + self.FINISH_STEP[self.render_style()]))
-        sb, b = np.array(bs).T
-        o = np.argsort(sb)
-        sb, b = sb[o], b[o]
-        self.log(f"   fuse: render metric bias at boundaries (m): {np.round(b, 2).tolist()}")
-        return sb, b
+        """(s at visible boundaries, shared render metric bias m) or None."""
+        out = _cal.metric_bias(paths, self.info, lambda: self.render_style(),
+                               finish_step=getattr(self, "FINISH_STEP", _cal.FINISH_STEP))
+        if out is not None:
+            self.log(f"   fuse: render metric bias at boundaries (m): {np.round(out[1], 2).tolist()}")
+        return out
 
     def _axis_anchors(self, bias) -> list:
-        """s of the boundaries ``bias`` (``_metric_bias``) was measured at: the contract's shared-axis anchors. A
-        withheld line carries the prior step ``FINISH_STEP``, not a measurement, so it is no anchor (the axis error
-        is not zero there)."""
-        if bias is None:
-            return []
-        sb = [float(x) for x in bias[0]]
-        if _line_withheld(*self.info.official_boundaries()):
-            sb = [x for x in sb if x != float(self.info.distance)]
-        return sb
+        """s of measured shared-axis anchors (excluding a withheld finish line's prior step)."""
+        return _cal.axis_anchors(bias, self.info)
 
     def _shape_bias(self, bias):
         """With ``metric_w`` > 0 the bias table (s, shift) becomes ds(s) + the bias left at the visible

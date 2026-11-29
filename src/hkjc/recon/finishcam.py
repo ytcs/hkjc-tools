@@ -15,8 +15,6 @@ offset are not observable here; they are fitted against the other feeds' arrival
 
 from __future__ import annotations
 
-import re
-
 import numpy as np
 
 from . import ocr
@@ -63,7 +61,7 @@ def _white_cloths(img, y_min, hsv=None):
         m = max(4, hh // 4)
         x0, y0, x1, y1 = max(0, x - m), max(0, y - m), min(W, x + w + m), min(H, y + hh + m)
         ring = white[y0:y1, x0:x1].copy()
-        ring[m : m + hh, m : m + w] = False
+        ring[y - y0 : y - y0 + hh, x - x0 : x - x0 + w] = False
         nring = (y1 - y0) * (x1 - x0) - w * hh
         if nring > 0 and ring.sum() / nring > RING_MIN:
             digs.append((x, y, w, hh))
@@ -104,9 +102,11 @@ def cloth_reads(img, *, y_min=150, n_field=14, x_center=None, x_half=700, white=
     ):  # only cloths near the line matter for crossings/gaps (OCR is the cost)
         boxes = [b for b in boxes if abs(b[0] + b[2] / 2 - x_center) < x_half]
     crops = [img[max(0, y - 8) : y + hh + 8, max(0, x - 10) : x + w + 10] for x, y, w, hh in boxes]
+    import unicodedata
+
     out = []
     for (x, y, w, hh), (txt, conf) in zip(boxes, ocr.rec_batch(crops)):
-        dg = re.sub(r"\D", "", txt)
+        dg = "".join(ch for ch in unicodedata.normalize("NFKC", txt) if "0" <= ch <= "9")
         if dg and 1 <= int(dg) <= n_field and conf >= 0.6:
             out.append((x + w / 2, y + hh / 2, int(dg), conf))
     return out
@@ -116,27 +116,43 @@ HORSE_LEN_M = 2.6  # nose-to-tail of a galloping thoroughbred at full stretch (+
 COCO_WEIGHTS = "models/coco_yolov8x.pt"
 
 
+_SCALE_MODEL = None
+
+
+def _scale_detector(dev, half_res):
+    global _SCALE_MODEL
+    import os
+
+    from ultralytics import YOLO
+
+    key = (dev, half_res)
+    if _SCALE_MODEL is not None and _SCALE_MODEL[0] == key:
+        return _SCALE_MODEL[1]
+    if dev.startswith("intel:") and half_res:
+        ov_dir = COCO_WEIGHTS.replace(".pt", "_544x960_openvino_model")
+        if not os.path.exists(ov_dir):
+            p = YOLO(COCO_WEIGHTS).export(format="openvino", imgsz=[544, 960], verbose=False)
+            os.rename(p, ov_dir)
+        val = (YOLO(ov_dir, task="detect"), dict(imgsz=(544, 960), device=dev))
+    else:
+        val = (YOLO(COCO_WEIGHTS), dict(imgsz=960))
+    _SCALE_MODEL = (key, val)
+    return val
+
+
 def horse_scale(frames_imgs, line_x):
     """px per metre ALONG the running direction near the finish line, from isolated horse boxes
     (COCO 'horse') of known nose-to-tail length. Median over frames; None if too few."""
     import os
 
-    from ultralytics import YOLO
-
     if not os.path.exists(COCO_WEIGHTS):
         return None
     dev = os.environ.get("HKJC_DEVICE", "cpu")
-    if dev.startswith("intel:") and frames_imgs and frames_imgs[0].shape[:2] == (540, 960):
-        # Intel iGPU via OpenVINO (fixed 544x960 input for the half-res 960x540 frames)
-        ov_dir = COCO_WEIGHTS.replace(".pt", "_544x960_openvino_model")
-        if not os.path.exists(ov_dir):
-            p = YOLO(COCO_WEIGHTS).export(format="openvino", imgsz=[544, 960], verbose=False)
-            os.rename(p, ov_dir)
-        m, kw = YOLO(ov_dir, task="detect"), dict(imgsz=(544, 960), device=dev)
-    else:  # ultralytics picks the GPU when one is present
-        m, kw = YOLO(COCO_WEIGHTS), dict(imgsz=960)
+    half_res = bool(frames_imgs and frames_imgs[0].shape[:2] == (540, 960))
+    m, kw = _scale_detector(dev, half_res)
     w = []
     for img in frames_imgs:
+        W = img.shape[1]
         r = m.predict(img, conf=0.4, classes=[17], verbose=False, **kw)[0]
         b = r.boxes.xyxy.cpu().numpy()
         for i, (x0, y0, x1, y1) in enumerate(b):
@@ -151,6 +167,7 @@ def horse_scale(frames_imgs, line_x):
                 (len(others) == 0 or not np.any(ov))
                 and abs((x0 + x1) / 2 - line_x) < 500
                 and x0 > 5
+                and x1 < W - 5
             ):
                 w.append(x1 - x0)
     return (float(np.median(w)) / HORSE_LEN_M, len(w)) if len(w) >= 5 else None
@@ -176,6 +193,9 @@ def scan(path, *, start_s=100.0, stop_s=160.0, fps=25.0, n_field=14, min_run=40,
             if i > stop_s * fps:
                 break
             img = fr.to_ndarray(format="bgr24")
+            small = img[::4, ::4]
+            if prev is not None and cur is not None and float(np.abs(small.astype(np.int16) - prev).mean()) < 1.0:
+                continue  # slow-motion repeat: identical frame keeps the same finish line
             lx = line_x(img)
             if lx is None or (cur is not None and abs(lx - cur["x0"]) > 6):
                 if cur is not None and len(cur["frames"]) >= min_run:
@@ -185,9 +205,6 @@ def scan(path, *, start_s=100.0, stop_s=160.0, fps=25.0, n_field=14, min_run=40,
                     continue
             if cur is None:
                 cur = dict(x0=lx, frames=[], xs=[], reads=[])
-            small = img[::4, ::4]
-            if prev is not None and float(np.abs(small.astype(np.int16) - prev).mean()) < 1.0:
-                continue  # slow-motion repeat
             prev = small
             u = len(cur["frames"])
             cur["frames"].append(i)
@@ -205,7 +222,7 @@ def scan(path, *, start_s=100.0, stop_s=160.0, fps=25.0, n_field=14, min_run=40,
     if cur is not None and len(cur["frames"]) >= min_run:
         runs.append(cur)
     if not runs:
-        return dict(line_x=np.nan, frames=np.zeros(0), reads=np.zeros((0, 6)))
+        return dict(line_x=np.nan, frames=np.zeros(0), reads=np.zeros((0, 6)), ppm=np.nan)
     best = max(runs, key=lambda r: len(r["reads"]))
     lx = float(np.median(best["xs"]))
     hs = horse_scale(best.get("imgs", []), lx / 2)  # half-res frames -> x2 for full-res px/m
@@ -272,7 +289,9 @@ def _tracks(sc, *, min_reads=4, y_tol=40.0):
         # Known cost: SPARSE reads of a moving cloth look isolated and can lose the reads near the line.
         med = np.array([np.median(xx[max(0, i - 3) : i + 4]) for i in range(len(xx))])
         k = np.abs(xx - med) < 80
-        return (uu[k], xx[k], yy[k]) if k.sum() >= min_reads else None
+        if k.sum() < min_reads or np.ptp(xx[k]) < 100:
+            return None
+        return (uu[k], xx[k], yy[k])
 
     raw = {int(n): R[R[:, 4] == n] for n in np.unique(R[:, 4]).astype(int)}
     for num, r in raw.items():
@@ -471,7 +490,9 @@ def _finish_gaps(sc, *, max_dx=1500.0, with_sd=False):
             for u, x in zip(uh, xh):
                 k = np.where(np.abs(ur - u) <= 1)[0]
                 if len(k):
-                    dx = x - xr[k[0]]
+                    # prefer exact shared frame ur == u over +-1 neighbour (avoids ~60 px lag bias)
+                    best_k = k[int(np.argmin(np.abs(ur[k] - u)))]
+                    dx = x - xr[best_k]
                     if abs(dx) < max_dx:
                         est[h].append(gr + dx)
     # horses seen CROSSING the line (chain members) are direct measurements: keep them with a single

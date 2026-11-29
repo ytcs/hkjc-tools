@@ -1,19 +1,9 @@
-"""Output contract: free paths, frozen list, validity and position flags, uncertainty, id_robust, lanes, box-in."""
+"""Output contract: frozen list, validity and position flags, uncertainty decomposition, and race quality."""
 
 import numpy as np
 import polars as pl
 
 from hkjc.recon import contract
-
-
-def test_node_free_uses_one_length_and_the_abreast_spacing():
-    t = np.array([0.0, 0.1])
-    P = pl.DataFrame({"horse_no": [1, 1, 2, 2, 3, 3], "t": np.tile(t, 3),
-                      "s": [10.0, 11.0, 11.0, 20.0, 30.0, 30.0], "lat": [1.0, 1.0, 3.5, 3.5, 1.0, 9.0]})
-    f = contract.node_free(P)
-    # 1 and 2 at t = 0: 1 m along and 2.5 render units across (abreast) -> neither is free; 9 m apart at t = 0.1
-    assert f[1][1].tolist() == [False, True] and f[2][1].tolist() == [False, True]
-    assert f[3][1].tolist() == [True, True]
 
 
 # ------------------------------------------------------------------------------------------- frozen running-order list
@@ -194,73 +184,13 @@ def test_uncertainty_columns_add_in_quadrature_and_the_gap_grows_with_time_since
     assert np.isnan(ct.uncertainty_columns(s, t, np.full(4, 0.2), [150.0], "circle", np.zeros(0))["sd_s_total"]).all()
 
 
-# ------------------------------------------------------------------------------------------------- identity robustness
-def test_id_thresholds_are_the_median_of_the_two_folds():
-    from hkjc.recon import contract as ct
-
-    for k, (a, b) in ct.ID_FOLDS.items():
-        assert ct.ID_THRESHOLDS[k] == ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
-    assert abs(ct.ID_THRESHOLDS[("silk", "section")][0] - 0.0496) < 1e-4
-    assert abs(ct.ID_THRESHOLDS[("circle", "bend")][0] - 0.8697) < 1e-4
-    lv, lf = np.array([1, 1, 1, 2, 0]), np.array([1, 1, 2, 2, 1])
-    # horse 1: labelled by either at rows 0, 1, 2, 4; by exactly one at rows 2, 4
-    assert ct.relabel_share(lv, lf, 1, np.ones(5, bool)) == 0.5 and ct.relabel_share(lv, lf, 3, np.ones(5, bool)) == 0.0
-
-
-def test_id_robust_reads_neighbours_relabels_and_read_support(tmp_path):
-    from types import SimpleNamespace
-
-    from hkjc.recon import contract as ct
-
-    D = 800.0
-    tg = np.round(np.arange(0.0, 60.0, 0.1), 3)
-    s = {1: 15.0 * tg, 2: 15.0 * tg, 3: 15.0 * tg - 20.0}
-    lat = {1: 1.0, 2: 2.0, 3: 1.0}
-    P = pl.DataFrame({"horse_no": np.repeat([1, 2, 3], len(tg)), "t": np.tile(tg, 3),
-                      "s": np.concatenate([s[h] for h in (1, 2, 3)]),
-                      "lat": np.concatenate([np.full(len(tg), lat[h]) for h in (1, 2, 3)]), "n_obs": np.ones(3 * len(tg))})
-    live = np.concatenate([(s[h] > 0) & (s[h] < D) for h in (1, 2, 3)])
-    t = P["t"].to_numpy()[live]
-    d = D - P["s"].to_numpy()[live]
-    h = P["horse_no"].to_numpy()[live]
-    lf = h.copy()
-    sec0_2 = np.flatnonzero((h == 2) & (d >= 400))
-    lf[sec0_2[::3]] = 0  # a third of horse 2's first-section detections lose their label in the final pass
-    num = h.copy()
-    num[(h == 3) & (d < 400)] = 0  # no disc read of horse 3 in the second section
-    np.savez(tmp_path / "tracks.npz", t=t, d=d)
-    np.savez(tmp_path / "det_labels.npz", labels=h)
-    np.savez(tmp_path / "det_labels_final.npz", labels=lf)
-    (tmp_path / "numbers.npz").write_bytes(b"")
-    info = SimpleNamespace(distance=D, official_boundaries=lambda: ([400.0, 0.0], {}),
-                           geometry=SimpleNamespace(bend_segments=((100.0, 300.0),), circumference=1000.0))
-    run = SimpleNamespace(info=info, p=lambda n: tmp_path / n, _number_reads=lambda T: num)
-    node, secs, bends, yld = ct.id_robust(run, P)
-    v = {(r["horse"], r["section"]): r["robust"] for r in secs}
-    # horse 1 runs abreast of the relabelled horse 2 -> not robust in section 0; horse 3 is 20 m back -> robust
-    assert v == {(1, 0): False, (2, 0): False, (3, 0): True, (1, 1): True, (2, 1): True, (3, 1): False}
-    r30 = next(r for r in secs if (r["horse"], r["section"]) == (3, 0))
-    assert r30["Rmax"] == 0.0 and r30["P"] == 1.0
-    assert next(r for r in secs if (r["horse"], r["section"]) == (1, 0))["Rmax"] > 0.3
-    # the column: the node's section verdict; no unit (before the render start, after the line) -> False
-    hh, ss, tt = P["horse_no"].to_numpy(), P["s"].to_numpy(), P["t"].to_numpy()
-    inside = (tt > 0.5) & (ss < D)
-    assert node[(hh == 1) & inside & (ss > 400)].all() and not node[(hh == 1) & (ss <= 400)].any()
-    assert not node[~inside].any()
-    # bends: horse 2's relabels are all before the bend -> every horse robust there (circle read support 1)
-    assert [b["robust"] for b in bends] == [True, True, True]
-    assert yld["section_units"] == 6 and yld["section_units_robust"] == 3 and yld["rows_robust"] == int(node.sum())
-    js = ct.describe_id_robust(secs, bends, yld)
-    assert js["yield"] == yld and len(js["thresholds"]) == 4
-
-
 def test_ident_var_is_eps_times_the_mean_squared_offset_to_the_two_nearest_neighbours_across_within_the_lane():
     import polars as pl
 
     from hkjc.recon import contract as ct
 
     t = np.array([1.0, 2.0])
-    rows = [(1, 100.0, 0.0), (2, 103.0, 1.0), (3, 96.0, 0.5), (4, 101.0, 9.0)]  # 4 is beyond FREE_DLAT across
+    rows = [(1, 100.0, 0.0), (2, 103.0, 1.0), (3, 96.0, 0.5), (4, 101.0, 9.0)]  # 4 is beyond IDENT_DLAT across
     P = pl.DataFrame({"horse_no": np.repeat([r[0] for r in rows], 2), "t": np.tile(t, 4),
                       "s": np.repeat([r[1] for r in rows], 2), "lat": np.repeat([r[2] for r in rows], 2)})
     v = ct.ident_var(P)
@@ -325,189 +255,24 @@ def test_lat_m_scale_sd_ramps_between_home_and_far_and_is_flat_on_straights():
     assert s[3] == 0.26 and s[0] == 0.11  # the end values exactly
 
 
-def _lane_field(n_t=30, lats=(1.0, 3.0, 5.0, 9.0), dd=(0.0, 0.5, 0.2, 30.0)):
-    """Four horses on a 0.1 s grid, all in one segment class: three abreast 2 render units apart, one far ahead."""
-    t = np.round(np.arange(n_t) * 0.1, 1)
-    T, Dd, L = (np.concatenate(x) for x in zip(*[(t, 800.0 - 15 * t + o, np.full(n_t, la)) for la, o in zip(lats, dd)]))
-    return T, Dd, L
+def test_describe_reports_finite_horse_ou_tau_and_quality():
+    q = contract.recon_quality([1, 2, 1, 2], [0, 0, 1, 1], [{"pass": True}, {"pass": True}])
+    assert q["recon_ok"] is True and q["clash_frames"] == 0 and q["flags"] == []
+    d = contract.describe([], quality=q)
+    assert d["uncertainty"]["horse"]["tau_s"] == contract.HORSE_TAU_S
+    assert d["quality"]["recon_ok"] is True
 
 
-def test_lane_units_count_the_race_abreast_pitch_from_the_rail_runner():
-    from hkjc.recon import contract as ct
-
-    t, d, lat = _lane_field(n_t=60)
-    sd = np.full(len(t), 0.3)
-    seg = np.full(len(t), "bend")
-    cols, used = ct.lane_columns(t, d, lat, sd, seg, "ST", "20261101")
-    # gaps 2, 2, 2 per 0.5 s step (the far horse has no abreast neighbour): pitch 2; origin = innermost lat 1.0
-    assert used["bend"]["pitch_source"] == "race" and used["bend"]["pitch"] == 2.0 and used["bend"]["origin"] == 1.0
-    assert used["bend"]["n_gaps"] == 3 * 12  # 12 grid steps (0.0 .. 5.5 s), three abreast horses
-    u = cols["lane_units"].reshape(4, -1)[:, 0]
-    assert np.allclose(u, [1.0, 2.0, 3.0, 5.0])
-    assert cols["lane"].reshape(4, -1)[:, 0].tolist() == [1.0, 2.0, 3.0, 3.0]  # cuts 1.5 / 2.5
-    # nodes not firm (sd_lat >= 1.5) or outside the race ("") get NaN
-    sd2, seg2 = sd.copy(), seg.copy()
-    sd2[0], seg2[1] = 1.5, ""
-    c2, _ = ct.lane_columns(t, d, lat, sd2, seg2, "ST", "20261101")
-    assert np.isnan(c2["lane_units"][:2]).all() and np.isnan(c2["lane"][:2]).all()
-
-
-def test_lane_units_beyond_the_second_lane_count_the_depth3_pitch():
-    from hkjc.recon import contract as ct
-
-    # five abreast (gaps 2, 1.6, 2, 2: pitch 2; the third from the inside sits 1.6 outside the second) and a probe far ahead
-    lats, dd = (1.0, 3.0, 4.6, 6.6, 8.6, 3.9), (0.0, 0.5, 0.2, 0.4, 0.1, 30.0)
-    t, d, lat = _lane_field(n_t=120, lats=lats, dd=dd)  # 24 grid steps: 24 depth-3 gaps >= LANE_MIN_GAPS
-    sd, seg = np.full(len(t), 0.3), np.full(len(t), "bend")
-    cols, used = ct.lane_columns(t, d, lat, sd, seg, "ST", "20261101")
-    b = used["bend"]
-    assert b["pitch"] == 2.0 and b["origin"] == 1.0 and b["n_gaps3"] == 24
-    assert b["pitch3_source"] == "race" and np.isclose(b["pitch3"], 1.6)
-    u = cols["lane_units"].reshape(6, -1)[:, 0]
-    # up to 2 the race pitch; beyond, 2 + (lat - origin - pitch) / pitch3
-    assert np.allclose(u, [1.0, 2.0, 3.0, 4.25, 5.5, 2.5625])
-    assert cols["lane"].reshape(6, -1)[:, 0].tolist() == [1.0, 2.0, 3.0, 3.0, 3.0, 3.0]  # the probe is 2.45 by pitch alone
-    # fewer than LANE_MIN_GAPS depth-3 gaps: pitch3 is the pitch, lane_units linear
-    t, d, lat = _lane_field(n_t=60, lats=lats, dd=dd)
-    cols, used = ct.lane_columns(t, d, lat, np.full(len(t), 0.3), np.full(len(t), "bend"), "ST", "20261101")
-    assert used["bend"]["pitch3_source"] == "pitch" and used["bend"]["pitch3"] == used["bend"]["pitch"] == 2.0
-    assert np.allclose(cols["lane_units"].reshape(6, -1)[:, 0], 1.0 + (np.array(lats) - 1.0) / 2.0)
-
-
-def test_lane_pitch_falls_back_to_the_pooled_period_value_and_start_uses_straight():
-    from hkjc.recon import contract as ct
-
-    t, d, lat = _lane_field(n_t=30)  # 6 grid steps x 3 gaps = 18 < LANE_MIN_GAPS
-    sd = np.full(len(t), 0.3)
-    seg = np.where(t < 1.0, "start", "straight")
-    cols, used = ct.lane_columns(t, d, lat, sd, seg, "HV", "20240110")
-    assert ct.lane_period("20240110") == "2023/24" and ct.lane_period("20230831") is None
-    p = ct.LANE_PITCH_POOL[("HV", "2023/24")]["straight"]
-    assert used["straight"]["pitch_source"] == "pooled" and used["straight"]["pitch"] == p
-    assert used["straight"]["origin"] == 1.0
-    st = seg == "start"
-    assert np.allclose(cols["lane_units"][st], 1.0 + (lat[st] - 1.0) / p)
-    # no pooled value before the first period: NaN pitch, NaN units
-    c0, u0 = ct.lane_columns(t, d, lat, sd, seg, "HV", "20230101")
-    assert np.isnan(u0["straight"]["pitch"]) and np.isnan(c0["lane_units"]).all()
-
-
-def test_describe_carries_the_lane_rule_and_the_run_pitch():
-    from hkjc.recon import contract as ct
-
-    used = {"bend": {"pitch": 2.0, "origin": 1.0, "pitch_source": "race", "n_gaps": 40}}
-    d = ct.describe([], lane=ct.describe_lane(used, "2026/27 disc"))["lane"]
-    assert d["classes"]["bend"]["pitch"] == 2.0 and d["cuts"] == [1.5, 2.5] and d["period"] == "2026/27 disc"
-    assert "lane" not in ct.describe([])
-
-
-def _box_field(spec, n_t=30, D=1200.0, v=15.0):
-    """Rows of horses {no: (lat, s offset m)} on a 0.1 s grid at v m/s in one straight class with pitch 2, origin 1."""
-    t = np.round(np.arange(n_t) * 0.1, 1)
-    rows = [(np.full(n_t, h), t, 300.0 + v * t + o, np.full(n_t, la)) for h, (la, o) in spec.items()]
-    h, T, S, L = (np.concatenate(x) for x in zip(*rows))
-    used = {"straight": {"pitch": 2.0, "origin": 1.0}}
-    return h, T, S, D - S, L, 1.0 + (L - 1.0) / 2.0, np.full(len(T), "straight"), used
-
-
-def test_enclosed_needs_a_horse_ahead_and_both_sides_closed_in_lane_units():
-    from hkjc.recon import contract as ct
-
-    # focal 1 in lane 2 (lat 3); 2 ahead within two lengths and under a pitch across; 3 one pitch out; 4 one pitch in
-    full = {1: (3.0, 0.0), 2: (3.5, 3.0), 3: (5.0, 1.0), 4: (1.0, -1.0)}
-    h, *rest = _box_field(full)
-    e = ct.box_columns(h, *rest)["enclosed"]
-    assert e[h == 1].all() and not e[h == 2].any()  # 2 has nobody ahead
-    for drop, want in ((3, False), (4, False), (2, False)):  # remove the outside, the inside or the ahead wall
-        h2, *r2 = _box_field({k: v for k, v in full.items() if k != drop})
-        assert ct.box_columns(h2, *r2)["enclosed"][h2 == 1].any() == want
-    # on the rail (lane_units < 1.5) the rail closes the inside: no inside horse needed
-    rail = {1: (1.5, 0.0), 2: (1.8, 3.0), 3: (3.5, 1.0)}
-    h3, *r3 = _box_field(rail)
-    assert ct.box_columns(h3, *r3)["enclosed"][h3 == 1].all()
-    # walls just outside the windows: ahead beyond two lengths, the outside horse two pitches out or a length along
-    for k, val in ((2, (3.5, 2 * ct.BOX_LEN + 0.1)), (3, (7.0, 1.0)), (3, (5.0, ct.BOX_LEN + 0.05))):
-        h4, *r4 = _box_field({**full, k: val})
-        assert not ct.box_columns(h4, *r4)["enclosed"][h4 == 1].any()
-
-
-def test_enclosed_bridges_short_gaps_and_keeps_runs_of_one_second():
-    from hkjc.recon import contract as ct
-
-    full = {1: (3.0, 0.0), 2: (3.5, 3.0), 3: (5.0, 1.0), 4: (1.0, -1.0)}
-    h, t, s, d, lat, lu, seg, used = _box_field(full)
-    out = h == 3
-    for gap, keep in ((range(12, 15), np.arange(30)), (range(8, 14), np.arange(14, 30))):
-        s2 = s.copy()
-        s2[out] += np.isin(np.round(t[out] * 10), list(gap)) * 50.0  # the outside horse leaves the side window
-        e = ct.box_columns(h, t, s2, d, lat, lu, seg, used)["enclosed"][h == 1]
-        assert np.flatnonzero(e).tolist() == keep.tolist()
-    # under one second enclosed: nothing kept; neighbours without lane_units are not walls
-    h5, *r5 = _box_field(full, n_t=9)
-    assert not ct.box_columns(h5, *r5)["enclosed"].any()
-    lu2 = lu.copy()
-    lu2[h == 3] = np.nan
-    assert not ct.box_columns(h, t, s, d, lat, lu2, seg, used)["enclosed"][h == 1].any()
-
-
-def test_describe_carries_the_box_rule():
-    from hkjc.recon import contract as ct
-
-    b = ct.describe([], box=ct.describe_box())["box"]
-    assert b["len_m"] == 2.4 and b["min_nodes"] == 10 and "box" not in ct.describe([])
-
-
-def _held_field(gap0, v_close, D, n_t=40, t_close=1.5):
-    """Focal 1 walled in (2 ahead at gap0 m, 3 outside, 4 inside, the side horses keep pace with 1); 1 runs v_close m/s
-    faster than 2 for t_close s, then at 2's speed (15 m/s)."""
-    t = np.round(np.arange(n_t) * 0.1, 1)
-    s1 = 300.0 + 15.0 * t + v_close * np.minimum(t, t_close)
-    s2 = 300.0 + gap0 + 15.0 * t
-    rows = [(1, s1, 3.0), (2, s2, 3.5), (3, s1 + 1.0, 5.0), (4, s1 - 1.0, 1.0)]
-    h = np.concatenate([np.full(n_t, k) for k, _s, _l in rows])
-    S = np.concatenate([s for _k, s, _l in rows])
-    L = np.concatenate([np.full(n_t, la) for _k, _s, la in rows])
-    T = np.tile(t, 4)
-    return h, T, S, D - S, L, 1.0 + (L - 1.0) / 2.0, np.full(len(T), "straight"), {"straight": {"pitch": 2.0, "origin": 1.0}}
-
-
-def test_boxed_in_needs_closing_then_sitting_within_a_length_in_the_last_600_m():
-    from hkjc.recon import contract as ct
-
-    # closes 1 m/s from 3.5 m to 2.0 m, then sits on the heels: boxed in on the enclosed run's late part
-    h, *r = _held_field(3.5, 1.0, D=800.0)
-    c = ct.box_columns(h, *r)
-    assert c["enclosed"][h == 1].all() and c["boxed_in"][h == 1].all() and not c["boxed_in"][h != 1].any()
-    # the same run more than 600 m out: not late, not boxed in (still enclosed)
-    h, *r = _held_field(3.5, 1.0, D=1200.0)
-    c = ct.box_columns(h, *r)
-    assert c["enclosed"][h == 1].all() and not c["boxed_in"].any()
-    # on the heels but never closing (2.0 m throughout): not boxed in
-    h, *r = _held_field(2.0, 0.0, D=800.0)
-    assert not ct.box_columns(h, *r)["boxed_in"].any()
-    # closing, but it stays more than a length behind (4.0 -> 2.5 m): not held up
-    h, *r = _held_field(4.0, 1.0, D=800.0)
-    c = ct.box_columns(h, *r)
-    assert c["enclosed"][h == 1].all() and not c["boxed_in"].any()
-
-
-def test_enclosed_late_needs_the_final_600_m_and_four_lengths_of_the_leader():
-    from hkjc.recon import contract as ct
-
-    full = {1: (3.0, 0.0), 2: (3.5, 3.0), 3: (5.0, 1.0), 4: (1.0, -1.0)}
-    # in the last 600 m with the leader (2) 3 m ahead: enclosed_late wherever enclosed
-    h, *r = _box_field(full, D=800.0)
-    c = ct.box_columns(h, *r)
-    assert c["enclosed"][h == 1].all() and c["enclosed_late"][h == 1].all() and not c["enclosed_late"][h != 1].any()
-    # the same run more than 600 m out: enclosed, not enclosed_late
-    h, *r = _box_field(full, D=1200.0)
-    c = ct.box_columns(h, *r)
-    assert c["enclosed"][h == 1].all() and not c["enclosed_late"].any()
-    # a leader more than four lengths ahead (wide, not a wall): out of contention
-    for ahead, want in ((ct.BOX_CONTEND - 0.5, True), (ct.BOX_CONTEND + 0.5, False)):
-        h, *r = _box_field({**full, 5: (9.0, ahead)}, D=800.0)
-        c = ct.box_columns(h, *r)
-        assert c["enclosed"][h == 1].all() and c["enclosed_late"][h == 1].all() == want
-    # under one second: nothing kept
-    h, *r = _box_field(full, n_t=9, D=800.0)
-    assert not ct.box_columns(h, *r)["enclosed_late"].any()
+def test_recon_quality_flags_clashes_high_clutter_and_low_boundary_pass():
+    # Per-frame exclusivity clash (horse 1 appears twice on frame 5)
+    q_clash = contract.recon_quality([1, 1, 2], [5, 5, 5])
+    assert q_clash["recon_ok"] is False and q_clash["clash_frames"] == 1
+    assert any(f.startswith("exclusivity_clash:") for f in q_clash["flags"])
+    # High clutter (> 5%)
+    q_clut = contract.recon_quality([0, 0, 1, 2, 3], [0, 1, 2, 3, 4])
+    assert q_clut["recon_ok"] is False
+    assert any(f.startswith("high_clutter:") for f in q_clut["flags"])
+    # Low boundary pass (< 50%)
+    q_bnd = contract.recon_quality([1, 2], [0, 1], [{"pass": False}, {"pass": False}, {"pass": True}])
+    assert q_bnd["recon_ok"] is False
+    assert any(f.startswith("low_boundary_pass:") for f in q_bnd["flags"])

@@ -103,14 +103,15 @@ def sample_profiles(img, cnt, to_px, P, Nin, offs):
 
 def ridge_response(L, S, V, half_w: int = 2, ctx: int = 6, along: int = 15):
     """Thin bright low-saturation line response along each profile (world px sampling)."""
-    from scipy.ndimage import uniform_filter1d
+    from scipy.ndimage import minimum_filter1d, uniform_filter1d
 
     core = uniform_filter1d(L, 2 * half_w + 1, axis=1)
     sm = uniform_filter1d(L, ctx, axis=1)
-    # a thin line is darker on BOTH sides: compare with the brighter side (the mean passes step edges)
-    side = np.maximum(np.roll(sm, half_w + ctx, axis=1), np.roll(sm, -(half_w + ctx), axis=1))
-    from scipy.ndimage import minimum_filter1d
-
+    # a thin line is darker on BOTH sides: compare with the brighter side (the mean passes step edges);
+    # pad with edge values rather than np.roll so narrow windows cannot wrap to the opposite side
+    sh = half_w + ctx
+    smp = np.pad(sm, ((0, 0), (sh, sh)), mode="edge")
+    side = np.maximum(smp[:, :-2 * sh], smp[:, 2 * sh :])
     Vw = minimum_filter1d(V, 2 * (half_w + 2 * ctx) + 1, axis=1)  # whole window must be on-map
     r = np.clip((core - side) * (S < 140) * Vw, 0, None)
     if along > 1:
@@ -184,7 +185,7 @@ class RailFrame:
             R = savgol_filter(R, win, 3, axis=0, mode="interp")
         else:
             T = np.gradient(R, axis=0)
-        T /= np.linalg.norm(T, axis=1, keepdims=True)
+        T /= np.linalg.norm(T, axis=1, keepdims=True) + 1e-12
         s = np.r_[0, np.cumsum(np.hypot(*np.diff(R, axis=0).T))]
         return cls(R, s, -inner * right_normal(T))
 
@@ -194,25 +195,48 @@ class RailFrame:
         when the trip revisits ground (multi-pass): the nearest vertex in space may be another lap."""
         from scipy.spatial import cKDTree
 
+        X = np.asarray(X, float)
+        if not len(X):
+            return np.zeros(0, float), np.zeros(0, float)
         if s_hint is None:
-            _, j = cKDTree(self.R).query(X)
+            tree = getattr(self, "_tree", None)
+            if tree is None:
+                tree = self._tree = cKDTree(self.R)
+            _, j = tree.query(X)
         else:
+            s_hint = np.asarray(s_hint, float)
             j = np.empty(len(X), int)
-            # bucket by hint so each bucket queries a local tree
-            order = np.argsort(s_hint)
-            for a in range(0, len(order), 2000):
-                ids = order[a : a + 2000]
+            # bucket by hint (also capping each bucket's s-span so multi-pass laps stay separated)
+            order = np.argsort(s_hint, kind="stable")
+            n = len(order)
+            a = 0
+            while a < n:
+                b = min(a + 2000, n)
+                s0 = s_hint[order[a]]
+                # keep each bucket within <= 3000 px of s so one local tree cannot fold onto another lap
+                while b > a + 1 and s_hint[order[b - 1]] - s0 > 3000.0:
+                    b = a + (b - a) // 2
+                ids = order[a:b]
+                a = b
                 lo, hi = s_hint[ids].min() - window, s_hint[ids].max() + window
                 v = np.where((self.s >= lo) & (self.s <= hi))[0]
+                if not len(v):
+                    v = np.arange(len(self.s))
                 tree = cKDTree(self.R[v])
-                dd, jj = tree.query(X[ids], k=min(8, len(v)))
-                jj = np.atleast_2d(jj)
+                k = min(32, len(v))
+                dd, jj = tree.query(X[ids], k=k)
+                dd = np.asarray(dd, float).reshape(len(ids), k)
+                jj = np.asarray(jj, int).reshape(len(ids), k)
                 cand = v[jj]
                 ok = np.abs(self.s[cand] - s_hint[ids][:, None]) < window
-                dd = np.where(ok, np.atleast_2d(dd), np.inf)
-                j[ids] = cand[np.arange(len(ids)), np.argmin(dd, axis=1)]
-        T = np.c_[self.Nout[:, 1], -self.Nout[:, 0]]  # any unit tangent (sign irrelevant below)
-        T = T * np.sign((np.gradient(self.R, axis=0) * T).sum(1))[:, None]
+                dd_m = np.where(ok, dd, np.inf)
+                best = np.argmin(dd_m, axis=1)
+                j[ids] = cand[np.arange(len(ids)), best]
+        T = getattr(self, "_T", None)
+        if T is None:
+            T = np.c_[self.Nout[:, 1], -self.Nout[:, 0]]
+            T = T * np.sign((np.gradient(self.R, axis=0) * T).sum(1))[:, None]
+            self._T = T
         d = X - self.R[j]
         along = (d * T[j]).sum(1)
         lat = (d * self.Nout[j]).sum(1)
@@ -392,9 +416,15 @@ def time_local_shift(tf, d_lead, odo, *, res_m=None, min_ticks=None):
     for a0, a1 in zip(edges[::2], edges[1::2]):
         if a1 - a0 < min_ticks:
             continue
-        i0, i1 = max(0, a0 - 1), min(len(et) - 1, a1)  # one tick either side: the taper
-        kt = np.r_[et[i0], et[a0:a1], et[i1]]
-        kr = np.r_[0.0, er[a0:a1], 0.0]
+        kt = list(et[a0:a1])
+        kr = list(er[a0:a1])
+        if a0 > 0:
+            kt.insert(0, et[a0 - 1])
+            kr.insert(0, 0.0)
+        if a1 < len(et):
+            kt.append(et[a1])
+            kr.append(0.0)
+        kt, kr = np.asarray(kt, float), np.asarray(kr, float)
         m = (tf >= kt[0]) & (tf <= kt[-1])
         shift[m] = np.interp(tf[m], kt, kr)
         n += 1
@@ -701,7 +731,11 @@ def extract_racing_rail(img, cnt, to_px, G, shape, X, handedness=None):
     C = centres(G, shape)
 
     def ext(a, b, L=700.0):
-        t = (a - b) / np.linalg.norm(a - b)
+        d = a - b
+        nrm = float(np.linalg.norm(d))
+        if nrm < 1e-9:
+            return np.repeat(a[None, :], 0, axis=0)
+        t = d / nrm
         return a + np.outer(np.arange(20, L + 1, 20), t)
 
     Ce = np.vstack([ext(C[0], C[min(30, len(C) - 1)])[::-1], C, ext(C[-1], C[max(-31, -len(C))])])

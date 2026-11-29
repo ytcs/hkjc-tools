@@ -197,8 +197,8 @@ likelihood ratio in the core (the silk render uses the learned appearance term, 
 ### hud
 
 Recognition-only OCR on fixed crops: the race clock on the film panel (every 10th frame), the render's
-odometer and its 8 legend slots (every frame; the slot crops at the features stage's stabilised legend row,
-`video.stable_legend_rows`). No read is skipped by a pixel-change test: the legend's number boxes
+odometer and its 8 legend slots (every frame; the slot crops at the race's stabilised legend row,
+`video.stable_legend_rows`, computed directly from the cached panels when `feats.npz` has not been written yet). No read is skipped by a pixel-change test: the legend's number boxes
 are not opaque, so a changed slot can differ less from its last read than an unchanged one differs between frames.
 Race-clock origin: `clock_f0 = median(frame − 25·clock)`. When the fixed crop gives fewer than 3 clock reads (a
 sponsor box above the clock pushes it down on some Happy Valley broadcasts), `ocr.read_clock_located` re-reads the
@@ -312,7 +312,8 @@ nose to tail) gives camera px/m; the box includes extended legs, so the ruler-ba
 calibrated on official finish gaps.
 
 `finishcam.tracks` keeps, per number, the lateral cluster read at the most distinct places (a static object read
-many times at one spot must not outvote the real cloth) and needs ≥ 4 reads and ≥ 100 px of motion. Digit
+many times at one spot must not outvote the real cloth) and requires ≥ 4 reads and ≥ 100 px of motion both before
+and after its running-median outlier filter. Digit
 drops ("1" on the "11" cloth) are removed when most of the shorter number's reads lie on the longer number's
 track; coinciding numbers keep the longer one. On the overhead camera (Happy Valley; `RaceRun.finish_sc`
 carries the geometry) reads of any number lying on a much better-read track (≥ 10 reads, ≥ 3× the reads it
@@ -337,7 +338,9 @@ A guard re-computes each detection's silk feature on the decoded panel and count
 
 ### The core: identify, fuse_video, fuse_final (`recon.core`)
 
-The three stages share one model and one objective.
+The core lives as a modular subpackage under `hkjc/recon/core/` (`constants`, `evidence`, `orders`, `state`,
+`assignment`, `moves`, `solver`, re-exported from `hkjc.recon.core`), with pure metric/lateral/re-timing helpers in
+`hkjc/recon/calibration.py`. The three stages share one model and one objective.
 The video-only product and the final product run the same code; they differ only in which observations the mask
 leaves visible (the final product adds the draw, the official times and the metric bias). Nothing is decided
 before the output: labels stay soft inside the solve, and the argmax is taken only when the label files are written.
@@ -347,13 +350,15 @@ before the output: labels stay soft inside the solve, and the argmax is taken on
 - lateral jumps > `CUT_JUMP_LAT` (0.6 units) within `CUT_JUMP_T` (0.2 s);
 - encounters: another tracklet starts or ends within `ENC_T`/`ENC_S`/`ENC_LAT` (0.2 s, 3 m, 1.5 units);
 - render camera transitions (`core.camera_transitions`: the sequential pose step into the frame is missing or has a
-  residual > `CAM_RESID` px);
-- an occluder's edge: the box enters or leaves `EDGE_PX` of the list band (silk render) or the disclaimer band.
+  residual > `CAM_RESID` (1.5) px);
+- an occluder's edge: the box enters or leaves `EDGE_PX` of the list band (silk render) or the disclaimer band (1–2 frame boundary jitter is debounced);
+- handoff duplicates: 1–4 overlapping frames (`DUP_MAX_OVL`) at the end of one piece and start of another within `DUP_S` / `DUP_LAT` are split off the shorter piece as an unlinked segment so both pieces can share one horse without a per-frame clash.
 
 Tracker continuity across a cut is a link with a reward in the objective: `LINK_TRACK` (4) at gaps and encounters,
 `LINK_WEAK` (1) at jumps, camera transitions and occluder edges, `LINK_CROSS` (2) for an end-to-start continuation
-between segments (≤ 1 s, ≤ 3 m at the segment's speed, ≤ 1 unit across). Exclusivity is per frame: one segment per
-horse per frame. A segment's detections are summarised by their means per `CHUNK` (0.5 s), sd
+between segments (≤ 1 s, ≤ 3 m at the segment's speed, ≤ 1 unit across). Exclusivity is a hard per-frame constraint:
+one segment per horse per frame (enforced with +∞ penalty in `label_terms` and `Refit.d_lab`, and repaired in every
+move generator). A segment's detections are summarised by their means per `CHUNK` (0.5 s), sd
 √(0.8²/n + `SD_S_COMMON`²) along and √(0.35²/n + `SD_L_COMMON`²) across, plus `CAM_SD_S`/`CAM_SD_L` within `CAM_WIN`
 of a camera transition. The within-chunk scatter (per coordinate, the squared residuals about the chunk's least-squares
 line in t over the row variance, so a horse's own motion inside the chunk is not scatter; none for a chunk of < 3
@@ -362,9 +367,10 @@ appearance and number splits of `observe` still cut tracklets; in the core they 
 
 **Per-box P(horse).** `core.p_horse` gives `P_GHOST` (0.01) to a short-lived box (tracklet < 50 detections) in an
 overlay zone: the list's icon band or the dark corner beside it (confidence < 0.75, silk render), the disclaimer band
-at glyph size, or the left edge far outside its frame's field; so does any box wholly inside the list band (a list
-icon: a horse there is hidden, not boxed). Any other box overlapping an occluder band gets
-`P_EDGE` (0.5); every other box gets `P_HORSE0` (0.97). A labelled detection costs −2 log(P/`P_HORSE0`). An
+at glyph size, or the left edge far outside its frame's field; to the shorter/lower-confidence box of a same-frame
+duplicate pair within (0.8 m along, 0.25 render units across) when its tracklet has < 50 detections; and to any box
+wholly inside the list band (a list icon: a horse there is hidden, not boxed). Any other box overlapping an occluder
+band gets `P_EDGE` (0.5); every other box gets `P_HORSE0` (0.97). A labelled detection costs −2 log(P/`P_HORSE0`). An
 unlabelled one costs `CLUTTER` − 2 log((1 − P)/(1 − `P_HORSE0`)). Rank counts weight each detection by P.
 
 **Detection term.** Per render frame, a local affine map from (s, lat) to panel px is fitted to the frame's horse
@@ -376,9 +382,9 @@ unobserved, so their missing box is no evidence.
 The frame's detection probability is estimated from its own count: p_f = (boxes + 1)/(runners in view + 2), clipped
 to [`P_DET_MIN`, `P_DET_MAX`]. The ceiling is the detector's recall of visible horses: silk 0.95, 0.86 on bends, disc
 0.985. The detector's recall varies by frame (camera, zoom), so a frame that boxes half the
-field makes a miss cheap. A runner labelled in the frame costs −2 log p_f. An unlabelled one costs
-−2 log(1 − p_f) × P(in view) (`core.miss_terms`). This keeps a path from floating unobserved through a part of the
-panel where the detector boxes the field.
+field makes a miss cheap. A runner labelled in the frame costs −2 log p_f; an unlabelled one costs
+−2 log(1 − p_f) × P(in view), both scaled by `DET_RATE` (0.20, matching the 2 Hz chunk rate; `core.miss_terms`).
+This keeps a path from floating unobserved through a part of the panel where the detector boxes the field.
 
 **State.** Every runner has s and lat at every node of the 0.1 s grid, seen or not. Along-track positions form one
 joint banded Gaussian over all runners, ordered node-major with lower bandwidth 2H. Its terms are:
@@ -388,9 +394,11 @@ joint banded Gaussian over all runners, ordered node-major with lower bandwidth 
 - the extra observations: finish camera, draw, official times;
 - the list's pairwise order factors.
 
-The mode comes from Newton with line search. The fault-state posteriors are the factors' weights (EM). Lateral
-uses one box-bounded banded smoother per runner. An unseen runner carries the posterior that the order factors
-shape, behind the horses the list puts ahead of it, with its own sd. The assignment step sees that sd.
+The mode comes from Newton with line search (unobserved horses initialise to the observed field's median s(t) so
+order-factor gradients act immediately on round 0). The fault-state posteriors are the factors' weights (EM), scaled
+by `LIST_RATE` (0.20, matching the 2 Hz chunk rate). Lateral uses one box-bounded banded smoother per runner. An
+unseen runner carries the posterior that the order factors shape, behind the horses the list puts ahead of it, with
+its own sd. The assignment step sees that sd.
 
 **Order evidence.** `core.statements` turns each list row into pairwise facts "a ahead of b" at the row's render
 time − `LAG` (0.3 s): adjacent read slots, and the last listed horse ahead of every unlisted runner on fully read
@@ -434,7 +442,8 @@ It is the sum of:
   avatar are strongly correlated, so the unit is the tracker tracklet: each detection weighs 1/(1 + (n − 1) `RHO`),
   n the tracklet's P(horse)-weighted count, and the tracklet reads q = (1 − `EPS`) softmax + `EPS`/H. Appearance
   says which runner an avatar is, not whether it is a horse (a list icon looks like a runner's silk), so the cost is
-  −2 log(q_h / max q) ≥ 0, against the best-matching runner; labelled versus clutter stays with P(horse) and the
+  −2 log(q_h / max q) ≥ 0, against the best-matching runner. In the core it is scaled to match the 2 Hz chunk scale
+  (×10) and capped per segment at 0.35 × `CLUTTER` × n_dets so labelled versus clutter stays with P(horse) and the
   kinematics. The tracklet's cost is split additively over its segments (each keeps its own rows' evidence and its
   share of the rest), so a tracklet costs the same however it is cut. `RHO` (0.48: a tracklet
   pools to about two detections); `EPS` (0.031) the share of avatars that render like another runner's silk. On the
@@ -472,17 +481,19 @@ It is the sum of:
    label whose unary is less than `SEG_SLACK` above its current one; the single relabels (`core.single_relabels`:
    segments of ≥ `LONG_N` detections with their unambiguous tracker continuation, to clutter or to each horse within
    `REL_GATE` of the segment's first box), pair exchanges (`core.pair_exchanges`: any two horses over the whole race,
-   or from a camera cut on, or up to it, where their paths are within `EXCH_S` along and `EXCH_L` across at the cut),
+   from a cut on, up to a cut, or across an interior window between consecutive cuts, covering every ≥ 3-segment cut
+   and up to 8 largest 2-segment cuts where their paths are within `EXCH_S` (6 m) along and `EXCH_L` (5 units) across),
    tracker-chain moves (`core.chain_moves`), abreast-pair swaps (`core.swap_moves`), permutation moves
-   (`core.permutation_moves`) and insertions (`core.insertion_moves`). They are scored by one-horse refits
+   (`core.permutation_moves`) and insertions (`core.insertion_moves`), each repaired for hard per-frame exclusivity.
+   They are scored by one-horse refits
    (`core.Refit`): every horse whose segments change is re-solved alone (its along-track mode under physics, prior,
    its observations and its order statements against the other horses' paths, the fault weights frozen at the state;
    its lateral smoother exactly); the list term over the statements touching the moved horses, J_lab and J_det
    (detection probabilities per frame) are taken exactly at the re-solved paths. Where the frozen-weight list change
-   exceeds `LIST_EXACT` (30), a fault chain may switch (an omission or order-wrong stretch): the weights are
-   re-estimated from the chains at the re-solved paths and the moved horses re-solved under them (`LIST_EM` rounds),
-   and the list term is taken exactly. Generator candidates are screened
-   first in closed form (`Refit.score_quick`: the quadratic change under the state's marginal band) and the
+   exceeds `LIST_EXACT` × `LIST_RATE` or any moved horse has an active fault chain, the list term is evaluated exactly
+   through `list_chains` (and with sweeps, the weights are re-estimated and the moved horses re-solved under them).
+   Generator candidates are screened first in closed form (`Refit.score_quick`: the quadratic change under the state's
+   marginal band, plus exact `list_chains` on multi-horse moves touching a persistent fault chain) and the
    `REFIT_TOP` lowest are refit; pool candidates are refit whole (the closed form misjudges multi-horse moves); the
    `SWEEP_TOP` lowest get `REFIT_SWEEPS` Gauss-Seidel sweeps over their horses, each re-solved against the others'
    re-solved paths. The predicted-negative candidates with disjoint horses and segments are applied together in one
@@ -494,9 +505,11 @@ It is the sum of:
    (candidates, Refit setup, closed form, refits, sweeps) and
    the closed form's per-horse terms with their memo hits (`Refit.horse_quick` is memoised per horse, dropped and
    added chunks). The hot loops run as Numba kernels (`hkjc/recon/nbk.py`, cached compilation): the bandwidth-2 band
-   Cholesky / solves / log det of `Refit.horse_quick`, the lateral smoother's box loop, the in-view projection and
-   `kin_costs`' refit downdates (not bitwise equal to the LAPACK / numpy versions; they agree within 1e-6 J). Each solve also logs the CPU of the state steps (joint base, Newton, EM, exact chains and bands,
-   lateral, sd, in_view, miss terms) and of the unaries (along-track kin, lateral kin, list votes, detection terms).
+   Cholesky / solves / log det of `Refit.horse_quick`, the O(n) band-Cholesky block predictive costs of `kin_costs`
+   (`nbk.kin_costs_coord`), the lateral smoother's box loop, the in-view projection, and exact batch/ragged
+   forward-backward (`nbk.hmm_batch`, `nbk.hmm_ragged_e1`) for `list_chains`. Each solve also logs the CPU of the state
+   steps (joint base, Newton, EM, exact chains and bands, lateral, sd, in_view, miss terms) and of the unaries
+   (along-track kin, lateral kin, list votes, detection terms).
 4. Only the `DESCENTS` (2) lowest distinct alternation ends are polished (step 3); the lowest polished end then
    descends again with the crossover runs toward the other end as its pool, while that lowers J. Moves are judged by
    full state steps of J only.
@@ -505,7 +518,8 @@ It is the sum of:
    state step; the lowest is kept when J falls by more than `MIN_GAIN`, and the bounded polish (step 3) descends from
    it. Init crossovers: every single part
    (`core.crossover_parts`) of the labelling against each of the five init MILP labellings, and every single part
-   and run of two consecutive parts against the companion labelling: the same final solve run beforehand on the
+   and run of two consecutive parts against the companion labelling: the alternation solve (`polish=False`, sharing
+   the scatter-independent state memo) run beforehand on the
    evidence with the scatter taken about each chunk's mean (`core.mean_scatter`), a different optimum whose parts
    hold multi-segment fixes no move of this solve reaches; the `END_N` (50) lowest
    in closed form are refit, and the lowest refit gets a full state step, kept when J falls by more than `MIN_GAIN`.
@@ -535,12 +549,11 @@ video labels and the starts. The official interior times re-identify horses in t
   and its evidence alone, not from the labellings the search visited: a fixed alternative set (`core.alternatives`:
   the chain-aware single relabels of every segment with ≥ `LONG_N` detections, and the pair exchanges over the whole
   race, cut → end and start → cut) is screened in closed form (`Refit.score_quick`); those screened at most
-  `POST_PRUNE` (1,842 J, weight 1e-4 at `T_PROB`) are re-screened by one-horse refits without the sweeps (`Refit.score`, reusing the final
+  `POST_PRUNE` (737 J, weight 1e-4 at `T_PROB`) are re-screened by one-horse refits without the sweeps (`Refit.score`, reusing the final
   polish round's `Refit`, whose scores are memoised per labelling at its state), the rest keep the closed-form value; those screened below `POST_BAND` (20 J) and those of
   the `POST_K` (20) lowest screened below `POST_FULL` (100 J) get a full state step (reusing the solve's), and each segment's P is the kept label's weight 1 against exp(−ΔJ/(2 `T_PROB`)) for every
   alternative's label on it (`core.alternative_posterior`). J's per-detection terms count correlated errors as
-  independent, so the weights are tempered: `T_PROB` 100, the smallest temperature whose p ≥ 0.99 labels keep the
-  masking property (they flip under the legend mask at most 1 % + 0.5 pp).
+  independent, so the weights are tempered: `T_PROB` 40, calibrated so p ≥ 0.99 labels keep the masking property.
 - `core_video.npz` / `core_final.npz`: segment labels, the final unaries, J per accepted step; the final's also the
   marginals.
 - `det_margins_final.npz`: 2 log(p/(1 − p)) of the kept label.
@@ -582,142 +595,33 @@ Both parquets carry `lat_m = a + b(d) × lat` and `sd_lat_m = b(d) × sd_lat` af
 
 ### Output contract
 
-For modelling on the paths (`recon.contract`). `fuse_final` appends these columns to `paths.parquet` after the path
-and metre columns and writes two artifacts. They are computed from the finished paths and change none of them, and
-none of the additions is a stage output or cache key.
+Path quality flags and calibrated uncertainty (`recon.contract`). `fuse_final` appends these columns to `paths.parquet`
+after the path and metre columns and writes `contract.json` and `det_margins_final.npz`. Downstream trip featurization
+(clearance, lane categories, box-in episodes, model-specific filters) is left to separate modelling modules.
 - `valid`: the node lies in a validity-flagged stretch of the horse (`contract.flag_stretches`). A detection is
   flagged when its video-only and final labels agree, it is at least 1 s after the first render detection and before
   the line, the horse's final path is firm there (sd_s < 1.5 m) and overlaps no other firm path (2.0 m along, 0.7
   across), and, on the disc render, its tracklet's majority confident disc read is the label. Flagged detections bridged
   over gaps ≤ 0.5 s form stretches of ≥ 10 detections and ≥ 2 s; on the silk render a stretch also needs the legend to
-  confirm the horse's rank on ≥ 3 and ≥ 80 % of its legend-read frames. Masked reads count as unread. So do the
-  frames of a frozen running-order list (`contract.legend_frozen`, from the list reads alone): the same near-cloth read
-  (every slot the field fills read, at least 6, and at most one inversion against ascending order, e.g. 2,1,3,…,8)
-  held for ≥ 5 s of race time, from its first to its last read; reads with an unread slot neither break nor extend
-  the hold. No stretch spans such a window: its detections are not flagged, so the stretches on either side must
-  each meet the criteria on their own. A list frozen in any other order cannot be told from a strung-out field by its
-  reads and is not caught.
-  The flag is validated against disc reads only (circle render); on the silk render no per-detection truth exists.
-- `pos_ok`: the position flag. A crossing of a horse at an official boundary the run sees passes when the horse is
-  observed there (a render detection with its final label within 0.5 s of the final path's crossing time), the final
-  path is firm (sd_s < 1.5 m), and the video-only path agrees with the official time within 1.25 m field-relative: its
-  crossing error (t − t_official) × its speed, minus that boundary's median over ≥ 3 horses. A node is `pos_ok` when
-  the horse is observed (as above, at the node's t) and firm at the node, and the identity check (the 1.25 m test)
-  holds at both bounding visible boundaries (the last at or behind the node and the first ahead of it; the single
-  neighbouring one before the first and after the last; no visible boundary: false). A withheld boundary is not a
-  bounding boundary, so masked runs read the next visible ones.
-- `free`: no other horse's path node at the same t within one length along (2.4 m) and one render abreast spacing
-  across (2.6 render units).
-- Along-track uncertainty (`contract.uncertainty_columns`; terms the posterior `sd_s` omits, added at write time, the
-  paths unchanged):
-  - `sd_s_axis`: sd of the shared distance-axis error, a race-level latent b(s) common to every horse at the same s.
-    Its core is a stationary OU process along s (`AXIS_S2`, correlation length `AXIS_ELL`) conditioned on its values
-    at the visible anchors (the boundaries `_metric_bias` measured a bias at; a withheld line's prior step is none); a scale mixture (weight `AXIS_PI` at `AXIS_K`
-    × the core sd) gives it a heavy tail, and the column is the mixture sd. NaN without an anchor.
-  - `sd_s_horse`: a per-horse persistent term (`HORSE_VAR` by render style; correlation 1 along the path, independent
-    across horses).
-  - `sd_s_gap`: a long-gap term. From its last labelled detection (Δt the time since it; before its first, the time
-    to it) an unseen horse coasts with white acceleration of the detection-level scale `GAP_SA` (0.67 m/s²/√s), an
-    integrated random walk v = `GAP_SA`² Δt³ / 3; the field holds it near its neighbours, so the term saturates:
-    var = v / (1 + v / `GAP_CAP`²), `GAP_CAP` 12.5 m. NaN for a horse never labelled.
-  - `sd_s_ident`: an identity term. With probability `IDENT_EPS` the label at a node belongs to one of the
-    `IDENT_K` = 2 nearest other paths along s within 2.6 render units across, and the error is then minus the offset
-    to it; the column is that mixture's sd, √(`IDENT_EPS` × the mean squared offset), 0 with no such neighbour.
-  - `sd_s_rel` = √(sd_s² + sd_s_horse² + sd_s_gap² + sd_s_ident²), the field-relative sd; `sd_s_total` =
-    √(sd_s_rel² + sd_s_axis²).
-- `id_robust` (`contract.id_robust`, appended after the along-track terms): the node's window is identity-robust, i.e. robust to how much
-  of the identity was decided by the final pass rather than the video alone. Two tests per window:
-  - relabel share: for the horse and every horse within 5 m along and 2.5 render units across of it at any window node,
-    take the share of its window detections labelled it by exactly one of the video-only (`det_labels`) and final
-    (`det_labels_final`) labels. The maximum must be ≤ tR;
-  - read support: the share of the horse's final-labelled window detections with a confident disc read naming it
-    (disc render), or of the legend rows in the window listing it (silk render), must be ≥ tP. Without a read source
-    it is not tested.
-  - windows: run nodes are those with finite s, before the line and at or after the field's render start (the
-    median over horses of each horse's first observed node after 0.5 s).
-    - The column uses the node's section unit: the horse's run nodes between two official section ends, at least 20
-      nodes. Its detections are those within 0.05 s of the unit's first and last node. A node outside every unit is
-      false.
-    - For descriptors over bends, contract.json gives a per-horse bend verdict: all its run nodes on the race's bends
-      pooled, the bend detections at or after the render start, and the legend rows between its first and last bend
-      node.
-  - thresholds: tR and tP are set per render style and window type (`ID_THRESHOLDS`). Each is the median of the two
-    folds' selected thresholds from one cross-fit on masked reruns. contract.json holds the run's per-section and
-    per-horse bend signals and verdicts and its yield (units, nodes and bend horses robust).
-- Lateral-metre error (`contract.lat_m_err`, appended last; **provisional**): the `lat_m` map's own error, which
-  `sd_lat_m` omits. By segment (`RaceRun.lat_m_segment`), `LAT_M_ERR` gives the sd of a per-horse part persistent
-  along the segment (`sd_lat_m_horse`) and of a per-node remainder about it (`sd_lat_m_node`). `sd_lat_m_scale` is the
-  race-level lateral scale; `sd_lat_m_total` = √(sd_lat_m² + sd_lat_m_horse² + sd_lat_m_node² + sd_lat_m_scale²).
-  - Sha Tin bend: persistent 0.60 m (the p90 of the per-horse bend-mean error against the drone / 1.645), per-node
-    0.25 m.
-  - Sha Tin home straight: one unsplit 0.58 m term (the map's leave-race-out residual p90 / 1.645), carried as the
-    persistent part; its per-node 0 means not split.
-  - NaN everywhere else, including every Happy Valley segment, even where `lat_m` is defined; NaN where `lat_m` is.
-  - These are design values, not a fit: Sha Tin only, from a drone comparison. On the Sha Tin bend, `sd_lat_m` alone
-    is overconfident and `sd_lat_m_total` is close to calibrated but narrow at the tail. The home-straight term has
-    not been scored.
-  - Race-level scale (`LAT_M_SCALE_*`, `contract.lat_m_scale_sd`): the render's per-race lateral scale varies race
-    to race, and no tested observable predicts it (field size, the abreast-gap ruler, the drawn width, the drone box
-    ruler). It is carried as variance: error = z × σ × (lat_m − a), with z ~ N(0, 1) ONE per race and segment, shared
-    by every horse and node of that race and segment. Consumers must treat it as one shared error per race and phase,
-    not as independent per node: a race or field mean keeps all of it. `sd_lat_m_scale` = σ × |lat_m − a|, defined
-    wherever `lat_m` is (Happy Valley included); the total stays NaN where the horse/node terms have no value.
-    - σ (log-scale sd): 0.15 in the start and straights; in bend and home a ramp in x = d − home straight length,
-      0.11 at x ≤ 0, 0.26 at x ≥ 400 m, linear between. These are the noise-free race-to-race sds of the render/drone
-      lateral ratio within venue × render style (drone-era q3d frames); contract.json `lat_m_err.race_scale`.
-- Lane (`contract.lane_columns`, appended after the lateral-metre error): `lane_units` counts lateral in the race's own
-  abreast pitch from its rail runner, and `lane` is its category: 1 rail (< 1.5), 2 two-wide (< 2.5), 3 three-plus.
-  The count is scale-free, so it needs no metres and is defined in every season and render style.
-  - Per race and segment class (`RaceRun.lat_m_segment`'s bend, home straight and other straight; start nodes use the
-    straight class), on firm nodes (sd_lat < 1.5) at whole multiples of 0.5 s:
-    - pitch: the median nearest-abreast lateral gap, to another firm node at the same time within 1 m along;
-    - fallback: with fewer than 20 gaps, the pitch is `LANE_PITCH_POOL`, the median race pitch for venue × period ×
-      class (`LANE_PERIODS`; none before 2023-09-01, so NaN there);
-    - origin: the median over time of the innermost firm node's `lat`;
-    - pitch3: the median inner gap of the depth-3 nodes (third from the inside among the class's firm nodes at the
-      same time within 1 m along), or the pitch where the class has fewer than 20 such gaps or a pooled pitch. The
-      lane beyond the second is about 0.94 pitch wide.
-  - `lane_units` = 1 + (lat − origin) / pitch up to 2, then 2 + (lat − origin − pitch) / pitch3, on firm in-race nodes.
-    It is NaN where sd_lat ≥ 1.5 or outside the race (before the first render frame, past the post), and `lane` is null
-    there.
-  - contract.json `lane` holds the run's pitch, pitch3, origin, gap counts and sources per class, with the rule and the
-    cuts.
-- Enclosed (`contract.box_columns`, appended after `lane`): `enclosed` is true where the horse is walled in ahead and
-  on both sides, with lateral counted in the race's abreast pitch, so it needs no metres and is defined in every season.
-  - At nodes with finite `lane_units` (neighbours count only where theirs is finite), with dS the along-track gap (m)
-    and dL the lateral gap divided by the pitch of the horse's segment class:
-    - ahead: a horse with 0 < dS ≤ 4.8 m (two lengths) and |dL| < 1;
-    - outside: a horse with |dS| < 2.4 m and 0 < dL < 2;
-    - inside: the same on the inside, or the rail (`lane_units` < 1.5).
-  - Runs of enclosed nodes are joined over gaps under 0.5 s and kept when they last ≥ 1 s.
-  - One pitch is about 1.2–1.4 m of `lat_m` off the home straight and 1.8 m in it (derived: drone-era race pitch ×
-    the `lat_m` slope), so this is a broader state than the same rule with 1 m lanes in metres.
-  - Both `enclosed` and `boxed_in` are false wherever `lane_units` is NaN, so false can mean undefined.
-    contract.json `box` holds the rules of both columns.
-- Boxed in (`contract.box_columns`, after `enclosed`): `boxed_in` marks a horse held up behind in the final 600 m. It
-  applies to an enclosed run with at least 0.5 s at d ≤ 600 m (its late part). The late window W is the nodes with
-  finite `lane_units` and d ≤ 600 m.
-  - Closing node: a node t such that t and the node 1 s earlier are both in W, and t is in the late part or the 1 s
-    before it. Over that second, the gap to the nearest horse ahead (0 < dS ≤ 4.8 m, |dL| < 1) shrank by at least
-    0.3 m.
-  - Held up: from the first closing node, the horse spends at least 1 s of the next 3 s within one length behind that
-    horse, with |dL| < 1 and both horses in W.
-  - The column is true on the run's late part.
-- Enclosed late (`contract.box_columns`, after `boxed_in`): `enclosed_late` is the regressor of hypothesis B-1 (the
-  modelling framework's late box-in test): enclosed in the final 600 m while in contention.
-  - Node condition: the raw enclosed condition (as `enclosed`, before runs are joined), finite `lane_units`,
-    d ≤ 600 m, and within four lengths (9.6 m) of the leader. The leader is the furthest-forward horse at the node,
-    capped at the post, so the rule needs no labels.
-  - Runs are joined over gaps under 0.5 s and kept when they last ≥ 1 s, as for `enclosed`.
-- `det_margins_final.npz`: per tracks row, 2 log(p/(1 − p)) of the final label, p its probability in
-  `det_labels_final.npz` (`core.probability_output`); NaN where unlabelled. Written by the core's outputs, not a stage
-  output.
-- `contract.json`: the definitions, the run's flagged stretches, its frozen-list windows, every visible crossing's
-  position verdict (observed, firm, r_v, identity check, pass), the uncertainty constants with the run's axis anchors,
-  the provisional `LAT_M_ERR` values, the run's lane pitch and origin per segment class, and `NOISE_TABLE`, the
-  per-detection noise of the
-  detection-only state-space model by feed and region (white sd and a frame-common AR(1) term); a row whose split
-  between the two is not identified carries `split_identified` false.
+  confirm the horse's rank on ≥ 3 and ≥ 80 % of its legend-read frames. Masked reads count as unread, as do frames of a
+  frozen running-order list (`contract.legend_frozen`: near-cloth read held ≥ 5 s); no stretch spans a frozen window.
+- `pos_ok`: the position flag. A crossing of a horse at a visible official boundary passes when the horse is observed
+  within 0.5 s, firm (`sd_s < 1.5 m`), and its video-only path agrees with the official time within 1.25 m
+  field-relative. A node is `pos_ok` when observed and firm at the node and `id_ok` holds at its bounding visible
+  boundaries.
+- Along-track uncertainty (`contract.uncertainty_columns`):
+  - `sd_s_axis`: shared distance-axis OU scale-mixture sd conditioned on visible anchors (NaN without an anchor).
+  - `sd_s_horse`: per-horse stationary OU sd (`HORSE_VAR` by render style, finite correlation time `HORSE_TAU_S` in
+    `contract.json`, independent across horses).
+  - `sd_s_gap`: saturating integrated-random-walk sd over gaps from the nearest labelled detection (`GAP_SA`, `GAP_CAP`).
+  - `sd_s_ident`: neighbour-swap mixture sd (`IDENT_EPS`, `IDENT_K` = 2 nearest paths within `IDENT_DLAT` = 2.6 render units).
+  - `sd_s_rel` = √(sd_s² + sd_s_horse² + sd_s_gap² + sd_s_ident²); `sd_s_total` = √(sd_s_rel² + sd_s_axis²).
+- Lateral-metre error (`contract.lat_m_err`, provisional): `sd_lat_m_horse`, `sd_lat_m_node` (Sha Tin bend/home only),
+  `sd_lat_m_scale` (race-level shared scale sd wherever `lat_m` is defined), and `sd_lat_m_total`.
+- `det_margins_final.npz`: per tracks row, 2 log(p/(1 − p)) of the final label from `core.probability_output` (NaN where unlabelled).
+- `contract.json`: race-level `quality` (`recon_ok`, `flags`, `clash_frames`, `clutter_rate`, `boundary_pass_rate`),
+  uncertainty definitions (including `HORSE_TAU_S` and axis anchors), flagged stretches, frozen legend windows,
+  crossing verdicts, and `NOISE_TABLE`.
 
 ### status
 
@@ -840,20 +744,6 @@ identical. Not bit-exact:
   oblique bend views. The map's own error (`sd_lat_m_*`, §4) is provisional: design values for the Sha Tin bend
   and home straight only, from a small drone comparison; NaN at Happy Valley and in every other segment. Its
   race-level scale term (`sd_lat_m_scale`) is shared per race and segment and defined wherever `lat_m` is.
-- **Lane category.** Against the official running comments' explicit lane statements, `lane` agrees with most but
-  falls short of 90 % in every season, and stated three-plus horses read low.
-- **Boxed in.** `boxed_in` finds about half of the stewards' late blocked-run statements, and most of its flagged runs
-  match no statement.
-  - The closing term was chosen on those statements, so its agreement is not confirmed on a fresh set.
-  - Node timing inside the late part is not validated.
-  - It fires for about a third of runners; the stewards report about one horse per race, so most of its flags have no
-    statement to confirm or refute them. It is less stable under masked reruns on the silk render than on the disc
-    render, so on silk use it beside `id_robust`.
-- **Enclosed late.** Less stable under masked reruns on the silk render than on the disc render. No calibrated
-  probability goes with it: a per-node probability built from the identity
-  margins understates the rerun disagreement on both renders.
-- **Enclosed is not a costly box-in.** Enclosure is common and often cheap before the home turn. In the final 600 m it
-  agrees with the stewards' blocked-run statements little more often than chance.
 - **Draw units.** `fuse_final` carries the spread unchanged: the draw prior (`STALL1_LAT`, `STALL_PITCH`, from a drone
   frame, approximately metres) acts only at t = 0, and the lateral box never binds.
 - **Shared metric error.** Between visible boundaries the product's distance metric is the render's, shifted by the
@@ -865,14 +755,12 @@ identical. Not bit-exact:
 - **Uncertainty columns.** The uncertainty columns (§4) do not yet meet the calibration targets; the gap term is
   too narrow for gaps of 1-6 s; Happy Valley 600 m carries a known distance bias, and a withheld first boundary with
   no visible boundary behind it runs 3-7 m late.
-- **Identity-robust flag.** The `id_robust` thresholds come from one cross-fit and are not yet confirmed on a fresh
-  set. The flag drops box-in units disproportionately, because box-in lives where identity is unstable. So box-in
-  should ship with the flag attached, not filtered by it.
 - **Render-vs-official conflicts.** A horse whose render path and official interior times disagree by more than a
   few metres keeps its render path; the video alone cannot say which side is wrong.
 - **Silk evidence.** The render appearance term pools a tracklet to about two detections (look-alike silks, the red
-  and blue families and navy rendered teal, are systematic errors), so it costs at most about 12 J units per tracklet and
-  decides near-ties only (summed over a tracklet it never makes labelling cheaper than clutter); the draw does not enter identity.
+  and blue families and navy rendered teal, are systematic errors) and is scaled to the 2 Hz chunk rate (×10) with a
+  per-segment clutter-safety cap (`0.35 × CLUTTER × n_dets`, so silk never makes clutter cheaper than labelling); the
+  draw does not enter identity.
 - **Finish-short horses.** A horse unobserved over the last metres has a path to the grid end, extrapolated with
   growing sd; once sd_s exceeds `SD_MAX`, or the grid ends first, it has no scored finish crossing.
 - **Fixed-rail drawing.** On some Sha Tin course settings (A+3, B, B+2) the render draws the fixed rail at a
