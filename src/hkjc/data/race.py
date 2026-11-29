@@ -293,6 +293,18 @@ class MaskedRace:
     def __init__(self, info, mask: Mask = Mask()):
         self._info = info
         self.mask = mask
+        # an index past the race's record would withhold nothing while the run records the mask as applied
+        if mask.boundaries():
+            n = info.sectionals["section"].n_unique()
+            bad = [j for j in mask.boundaries() if j >= n]
+            if bad:
+                raise ValueError(f"mask '{mask}': boundary {bad} out of range, the race has {n} sectional boundaries "
+                                 f"(0..{n - 1})")
+        if mask.subsplit is not None:
+            n = len(official_subsplits(info)[0])
+            if mask.subsplit >= n:
+                raise ValueError(f"mask '{mask}': subsplit {mask.subsplit} out of range, the race has {n} sub-split "
+                                 "points")
 
     def __getattr__(self, name):
         if name in MaskedRace.PRE_RACE:

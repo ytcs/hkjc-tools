@@ -120,6 +120,16 @@ def test_withheld_boundary_is_hidden_exactly(j):
     assert v.official_order() == ([] if last else ORDER)
 
 
+def test_mask_index_beyond_the_record_is_refused():
+    """A boundary or sub-split index the race does not have would withhold nothing while mask.txt records it."""
+    info = _info()
+    n = len(official_boundaries(info)[0])
+    MaskedRace(info, Mask(boundary=n - 1))
+    for mask in (Mask(boundary=n), Mask(boundary=(0, n + 2)), Mask(subsplit=0)):  # this record has no sub-splits
+        with pytest.raises(ValueError, match="out of range"):
+            MaskedRace(info, mask)
+
+
 def test_withheld_outcome_hides_everything():
     v = MaskedRace(_info(), Mask(outcome=True))
     assert v.official_boundaries() == ([], {})
