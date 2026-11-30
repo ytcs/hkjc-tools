@@ -108,10 +108,8 @@ def _parse_odometer(txt, conf, max_m: int = 4000) -> float | None:
 
 
 def _legend_slot_x(W: int, n_slots: int = 8) -> list:
-    """Column centres of the legend's number boxes. A field of 8+ shows 8 slots at pitch W/8.8; a smaller
-    field of N spreads its N slots about the same centre (digits centred at 0.466 W) at a wider pitch,
-    (211 - 13 N) / 945 W: the digit centres of a 7-runner (ST 2024-04-14 R8) and a 6-runner legend (ST
-    2025-04-13 R1) on the 945 px panel sit 120 and 133 px apart (the line gives 107 px at N = 8, measured 108)."""
+    """Column centres of the legend's number boxes (8 slots at pitch W/8.8; fewer runners spread symmetrically
+    around 0.4635 W at pitch (211 - 13 N) / 945 W)."""
     if n_slots >= 8:
         return [int(0.064 * W + k * W / 8.8) for k in range(8)]
     pitch = (211 - 13 * n_slots) / 945 * W

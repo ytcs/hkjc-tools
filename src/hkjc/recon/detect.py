@@ -113,8 +113,7 @@ def _silk_bins(hsv, dark_w):
 
 def silk_feature(panel, det) -> np.ndarray:
     """Silk signature of a render avatar: pastel/vivid hue bins + white + (down-weighted) dark,
-    excluding turf and horse-brown pixels (in ``silk_hist`` the brown body dominated and pastel silks
-    counted as white, leaving self-vs-other matching at chance)."""
+    excluding turf and horse-brown pixels."""
     import cv2
 
     cx, cy, w, h = det[:4]

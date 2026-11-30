@@ -39,8 +39,7 @@ FIELD_GAP_M = 4.0
 SLIDE_MS = 0.8
 SD_TIGHT = 1.5
 FLOOR_M = 8.0  # m: an unlisted horse this far ahead of the rearmost tight listed horse contradicts the list
-# contiguous off-map stations that flag the rail (~10 m): accepted rails reach 44, a known bad bulge 699
-OFF_MAP_RUN = 100
+OFF_MAP_RUN = 100  # contiguous off-map rail stations (~10 m) that flag a bad rail
 
 
 def _kinks(R):

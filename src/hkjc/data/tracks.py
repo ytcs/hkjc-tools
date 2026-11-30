@@ -9,26 +9,11 @@ outward from the current inner rail.
 Official (HKJC course page, racing.hkjc.com racing_course.asp): the per-course home straights and
 widths, and the AWT's 365 m straight and 22.8 m width.
 
-Measured: the turf bend segments and the Happy Valley circumference. A turn is where the rail's
-curvature exceeds 1 mrad/m (radius under 1 km). Curvature is read from the rendered rail that
-``hkjc.recon`` extracts (``rail.npz``) against the race's own distance-to-go metric (the render's
-odometer; at the official 600 m point it agrees with the official time to 0.4 m, median). The sample is
-193 reconstructed races from 2023-26: 91 at Happy Valley (courses A/B/C/C+3) and 102 on the Sha Tin
-oval (A/A+3/B/B+2/C/C+3). Each boundary is the median over course settings of the per-course medians,
-rounded to 5 m. Moving the threshold between 0.5 and 2 mrad/m moves the boundaries by at most 10 m.
-The home bends rest on 78-91 races each. The far turns rest on fewer, because only long races render
-them: the HV far-turn entry on 75 races and its end on 24. The Sha Tin far bend is run only from the
-2,000 m+ starts. Its entry, 1,385 m, is the median over the 6 races of 2,000 m (the course-A median is
-noise), and its end rests on 2 races.
-
-Distances are on the odometer's line, about 4 m outside the rail. On the rail itself a boundary sits
-4 m x (radians turned since the finish) closer to the finish: 11 m at the end of the home bend, 25 m
-after a full lap. The rail moves out with the course setting, and the boundaries after the home bend
-move with it (up to about 35 m between A and C+3). These per-venue segments do not model that.
-
-Sha Tin turf starts of 1,200-1,800 m are on the back straight's extension and never run the far turn
-(``SHA_TIN_TURF_BACK``). The AWT segments are a reconstruction from circumference + home straight; no
-AWT race has been measured.
+Measured: turf bend segments (rail curvature > 1 mrad/m, radius < 1 km) and Happy Valley circumference
+(~1,480 m) on the odometer line (~4 m outside the rail; rounded to 5 m). On the rail itself a boundary sits
+4 m x (radians turned since the finish) closer to the finish. Sha Tin turf 1,200-1,800 m starts run on the
+back straight extension and never run the far turn (``SHA_TIN_TURF_BACK``). AWT segments are derived from
+circumference + home straight.
 """
 from __future__ import annotations
 
@@ -65,18 +50,7 @@ class TrackGeometry:
         return any(a <= dm < b for a, b in self.bend_segments)
 
 
-# --------------------------------------------------------------------------- venues
-# Happy Valley turf, measured (see the module docstring):
-# - home straight [0,315];
-# - home bend [315,590], 2.8 rad (HKJC's Sanatorium Bend 450 and Crescent Bend 600 sampling points);
-# - back straight [590,920] (The Rock 750 and Back Straight 900 lie on it);
-# - HKFC + Stable bends [920,1480], 3.5 rad, one turn at 1 mrad/m running to the winning post. It eases to
-#   about 2 mrad/m near 1,080-1,100 m, where the two bends meet.
-# Circumference: the far turn ends at 1,456-1,501 m by course (median 1,478), and races over a lap meet the
-# home bend again 1,480-1,505 m further out. So one lap on the odometer's line is about 1,480 m. The quoted
-# ~1,450 m (not on the HKJC course page) plus 2*pi x 4 m for a line 4 m outside the rail gives 1,475 m.
-# Not measured: the 1,000 and 1,200 m start areas (their rendered rails end before the start), so whether those
-# starts sit on chutes is open; they are given the lap's segments.
+# Happy Valley turf: home straight [0,315], home bend [315,590], back straight [590,920], far bends [920,1480].
 HAPPY_VALLEY = TrackGeometry(
     name="Happy Valley",
     venue="HV",

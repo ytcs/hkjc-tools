@@ -844,8 +844,7 @@ def fixed_rail_gap(img, cnt, to_px, rail, inner, ppm, expected_m, *, band_m=2.5,
     T = np.gradient(rail, axis=0)
     T /= np.linalg.norm(T, axis=1, keepdims=True)
     Nin = inner * right_normal(T)
-    # ``ridge_response`` uses np.roll, which WRAPS at the window ends: sample a PADDED window and take
-    # the argmax inside the band only, or band-edge offsets compare against the far end and fire.
+    # Sample a padded window so band-edge offsets retain full ridge context.
     pad = 32
     offs_all = np.arange((expected_m - band_m) * ppm - pad, (expected_m + band_m) * ppm + pad, 1.0)
     L, S, V = sample_profiles(img, cnt, to_px, rail, Nin, offs_all)

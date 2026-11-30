@@ -267,8 +267,8 @@ def camera_transitions(pose, frames) -> np.ndarray:
 
 def segments(t, s, lat, fr, members, cam_frames, edge=None):
     """Cut tracker tracklets into segments at stitched gaps, lateral jumps, encounters, render camera transitions and
-    where a tracklet enters or leaves an occluder's edge (``edge`` per detection), and split 1-4 frame handoff
-    duplicates into their own unlinked segments so consecutive tracklets of one horse stay per-frame feasible.
+    where a tracklet enters or leaves an occluder's edge (``edge`` per detection), and split overlapping handoff
+    duplicates (up to DUP_MAX_OVL frames) into unlinked segments so consecutive tracklets of one horse stay feasible.
     -> (seg per detection, links)."""
     seg = np.full(len(t), -1)
     mem = [np.asarray(m, int)[np.argsort(t[np.asarray(m, int)])] for m in members if len(m)]
@@ -304,9 +304,7 @@ def segments(t, s, lat, fr, members, cam_frames, edge=None):
         pieces.extend(sp)
         piece_trk.extend([i] * len(sp))
         links.extend((first + q, first + q + 1, cut[b]) for q, b in enumerate(bnd))
-    # Handoff duplicates: 1-4 overlapping frames at the end of one tracklet's piece and start of another's
-    # where every shared-frame box pair is within DUP_S / DUP_LAT (same horse boxed twice). Split the
-    # overlapping boxes off the shorter piece as an unlinked segment so both pieces can share one horse.
+    # Split overlapping handoff duplicates (<= DUP_MAX_OVL frames, within DUP_S / DUP_LAT) off the shorter piece.
     if len(pieces) > 1:
         p_lo = np.array([int(fr[p[0]]) for p in pieces])
         p_hi = np.array([int(fr[p[-1]]) for p in pieces])

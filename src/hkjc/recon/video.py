@@ -285,10 +285,7 @@ def tick_grid(idx):
     frames or are not 2-3 frames apart (not a 10 Hz render).
 
     When the vote over all frames fails, only frames that follow the previous one by 2-3 frames (the
-    10 Hz cadence) vote. Live film that passes the render gate (``film_keep``; e.g. ST 2024-12-29 R8)
-    changes on every frame, so a few seconds of it put the top two residues below 90 % of all frames;
-    without a grid, ``grid_keep`` keeps every video keyframe re-encode and ``tick_frame`` leaves tick
-    times unshifted."""
+    10 Hz cadence) vote, so leading live film that passes the render gate cannot outvote the grid."""
     idx = np.asarray(idx, dtype=np.int64)
     grid = _residue_vote(idx)
     if grid is None and len(idx) > 1:
@@ -441,17 +438,11 @@ def _render_lock(gap):
 
 def film_keep(idx) -> np.ndarray:
     """Boolean keep-mask over yielded frame indices: drop live film that passed the render gate
-    before the render.
+    before the 10 Hz render starts.
 
-    On 9 of 329 replays (e.g. ST 2024-12-29 R8) 0.6-5 s of live start film in the right panel pass the
-    silk render gate. The render changes every 2-3 frames (10 Hz in 25 fps video) and never on two
-    consecutive frame pairs; film changes on every frame, except where a static gate shot falls under
-    the de-dup tolerance. The render runs from its first ``RENDER_LOCK`` gaps alternating 2 and 3
-    frames. Fires only if a run of ``FILM_RUN`` consecutive 1-frame gaps precedes that point; then
-    every frame up to the end of the last run of >= 2 consecutive 1-frame gaps before it is dropped
-    (the film's slow parts included). Nothing is dropped otherwise, or when the stream never shows
-    the 10 Hz cadence. Filtering the de-dup stream afterwards is exact: the film ends at a render-gate
-    dropout or differs from the first render frame by far more than the de-dup tolerance."""
+    The render changes every 2-3 frames (10 Hz in 25 fps video) and locks once ``RENDER_LOCK`` consecutive
+    gaps alternate 2 and 3 frames. If ``FILM_RUN`` consecutive 1-frame gaps precede that lock, drop every
+    frame up to the end of the last >= 2-frame run of 1-frame gaps before the lock."""
     idx = np.asarray(idx, dtype=np.int64)
     keep = np.ones(len(idx), bool)
     gap = np.diff(idx)

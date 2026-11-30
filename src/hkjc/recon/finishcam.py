@@ -329,12 +329,8 @@ def _tracks(sc, *, min_reads=4, y_tol=40.0):
                     out.pop(sh, None)
                 else:
                     out[sh] = tr
-    # MISREADS ON A WELL-READ CLOTH (overhead camera, sc["overhead"]: each lane is its own image band):
-    # reads of any other number lying on a much better-read track (on its robust line within 60 px, its lane
-    # within 30 px, inside its passage +-10 frames) are that cloth read wrongly ('3' on the '7' cloth);
-    # removed before tracks are built, else they merge with the other number's real reads elsewhere into one
-    # track with a false crossing (HV 2026-11-18 R6). Not on the Sha Tin side-on camera: horses abreast
-    # share an image band there, and the rule took other horses' true reads.
+    # Overhead camera only: drop other numbers' reads lying on a much better-read cloth's line/lane
+    # (side-on camera shares image bands across abreast horses).
     for lng in sorted(list(out), key=lambda n: -len(out[n][0])) if sc.get("overhead") else ():
         if lng not in out:
             continue

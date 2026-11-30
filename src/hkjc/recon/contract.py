@@ -441,23 +441,10 @@ def uncertainty_columns(s, t, sd_s, anchors, style, label_t, ident=0.0) -> dict:
             "sd_s_total": np.sqrt(rel ** 2 + ax ** 2)}
 
 
-# ------------------------------------------------------------------------------------------------ lateral-metre error
-# The lat_m map's own error (m), PROVISIONAL design values, not fitted parameters: Sha Tin only, from a comparison with the
-# drone on 7-9 races. By (venue, segment of RaceRun.lat_m_segment): (sd of a per-horse part persistent along the segment,
-# sd of the per-node remainder about it).
-# - Sha Tin bend: the persistent sd is the p90 of the per-horse bend-mean error / 1.645 (0.60 m); the per-node remainder
-#   is 0.25 m. Held out by race the total is still narrow at the tail.
-# - Sha Tin home straight: the map's leave-race-out residual p90 / 1.645 (0.58 m), not split and carried whole as the
-#   persistent part. Its per-node 0.0 means "not split", not a measured zero.
-# Every other segment and every Happy Valley segment has no value, so the three columns are NaN there while lat_m may be
-# defined.
+# Provisional lateral-metre error (m) per (venue, segment): (persistent per-horse sd, per-node remainder sd).
+# ST home is unsplit (0.0 remainder = not split); other segments and HV yield NaN.
 LAT_M_ERR = {("ST", "bend"): (0.98 / 1.645, 0.25), ("ST", "home"): (0.95 / 1.645, 0.0)}
-# Race-level lateral scale: the render's per-race scale error, which no tested observable predicts (field size, the
-# abreast-gap ruler, the drawn width, the drone box ruler). Error = z x sigma x (lat_m - a), z ~ N(0, 1) ONE per race and
-# segment (lat_m_segment), shared by every horse and node of that race and segment; a = the map intercept. sigma (log-scale
-# sd) is the noise-free race-to-race sd of the render/drone lateral ratio within venue x render style: start and straight
-# LAT_M_SCALE_STRAIGHT; bend and home a ramp in x = d - home straight length, LAT_M_SCALE_RAMP (x, sigma) at both ends,
-# linear between (the lat_m map's ramp).
+# Shared race-level log-scale sd per segment: constant on start/straight, linear ramp in (d - home_straight) on bend/home.
 LAT_M_SCALE_STRAIGHT = 0.15
 LAT_M_SCALE_RAMP = ((0.0, 0.11), (400.0, 0.26))
 

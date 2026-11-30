@@ -4,8 +4,7 @@
 and skipped when its ``OUTPUTS`` exist (``force=`` re-runs named stages). Stages:
 
   frames    AVV render: unique 10 Hz frames cached (pixels, frame index, clock)
-  features  avatar detections (self-supervised YOLO) + silk histograms; turf ORB features (the
-            detections masked) + consecutive step matches
+  features  avatar detections (self-supervised YOLO); turf ORB features (detections masked) + step matches
   pose      camera pose graph (sequential/long-baseline/loop edges) -> world poses
   worldmap  mosaic of the registered frames (static world: turf, rails, painted markers)
   detect    the avatar detections (+ map-difference blobs where YOLO is blind)
@@ -22,8 +21,6 @@ and skipped when its ``OUTPUTS`` exist (``force=`` re-runs named stages). Stages
             paths_video.parquet (no official outcome data)
   fuse_final  the core again with the official records the mask leaves visible -> paths.parquet + the contract
   validate  gates vs the full official record
-
-Memory: run under a hard cap (``scripts/capped.sh``) — the MP4s and feature caches are large.
 """
 
 from __future__ import annotations
@@ -124,9 +121,7 @@ DEPS = {
 }
 
 
-# m outside the extracted racing rail: the line whose arc length the HUD odometer's metres follow, per venue (frozen
-# from the pooled HUD tick loss alone, no official data). Happy Valley only: the Sha Tin line (4.60 m) made the product
-# worse at 200 m.
+# m outside the extracted racing rail where the HUD odometer's arc length runs (Happy Valley only).
 METRIC_W = {"HV": 3.10}
 
 
@@ -366,8 +361,7 @@ class RaceRun:
                 pr.join()
         self.write_status()
 
-    # video-only health checks: thresholds sit between readable silk-render races (worst 5.1 ticks/s, 0.64 markers
-    # per runner) and unreadable renders (<= 3.5 ticks/s, ~0.08 markers per runner)
+    # Video-only health thresholds separating readable renders from unreadable ones.
     HEALTH_TICKS_PER_S = 4.0  # unique render frames per expected race second (distance / 16.5 m/s)
     HEALTH_MARKERS = 0.4  # median avatar detections per render frame / runners
     HEALTH_CLOCK_READS = 3  # race-clock reads (the clock zero, film and start need them)
@@ -1401,8 +1395,7 @@ class RaceRun:
             for h in sds
         ]
 
-    # gate geometry from the drone's top-down start frame (HV 06-03 R8): 40.2 px stall pitch at
-    # 38.0 px/m (racing -> outer rail 855 px = 22.5 m on course C); stall 1 abuts the racing rail
+    # Gate geometry: stall 1 abuts the racing rail; pitch between stall centres.
     STALL_PITCH = 1.06  # m between stall centres
     STALL1_LAT = 2.5  # m: stall-1 centre off the racing rail
     DRAW_SD = 0.4  # m
@@ -1452,13 +1445,8 @@ class RaceRun:
                                           horse=int(h), tid=32_000 + int(h)))
         return out
 
-    # official finish times are photo-finish, published to 0.01 s (~0.1 m at race speed): near-hard in the final
-    # product, so a mislabelled render tracklet conflicts with them (and is demoted) instead of bending them
+    # Official finish (photo-finish, 0.01 s) is near-hard; interior sectionals (0.04 s quantised margins) are soft.
     OFFICIAL_SD = 0.1
-    # official INTERIOR times (the leader's time plus a margin quantised to 0.04 s) against the video paths, once each
-    # boundary's shared offset is removed: pooled robust sd over 60 development races, residuals beyond 3
-    # robust sd left out (5 %: the gross misses, which stay identity claims): 0.99 m at 400 m to go (after the render's
-    # late camera change), 0.88 m at the other boundaries
     OFFICIAL_INTERIOR_SD = 0.88
     OFFICIAL_400_SD = 0.99
 

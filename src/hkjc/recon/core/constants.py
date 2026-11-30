@@ -44,7 +44,7 @@ DUP_MAX_OVL = 30  # overlapping render frames (<=3 s) at a tracklet handoff that
 DUP_S, DUP_LAT = 1.0, 0.30  # m, render units: box proximity of a handoff duplicate (same horse boxed twice)
 LINK_TRACK, LINK_WEAK, LINK_CROSS = 4.0, 1.0, 2.0  # -2 log link rewards: tracker continuity / jump or camera / cross
 CROSS_GAP, CROSS_S, CROSS_LAT = 1.0, 3.0, 1.0
-# physics prior (as fusion.Prior)
+# physics prior (3-regime along-track accel sd + standing-start velocity prior)
 A_SD_S, A_SD_START, A_SD_SETTLE, T_LAUNCH, T_START = 0.85, 6.0, 2.5, 3.0, 6.0
 A_SD_L, VL_SD, L_MIN = 0.25, 2.0, 0.3
 S0_SD, V0, V0_SD, V0_START_SD = 100.0, 16.0, 8.0, 0.5  # proper prior at grid start (v0_sd=0.5 for standing gate start)
@@ -56,9 +56,7 @@ LIST_RATE = 0.20  # effective independent sample rate factor (10 Hz -> 2 Hz, mat
 P_FROZEN_IN, P_FROZEN_STAY = 1e-3, 0.995  # per list row
 PF0_FROZEN = 0.9  # start solve: P(frozen) of a row inside a held near-cloth read
 P_OMIT_IN, P_OMIT_STAY = 1e-4, 0.999  # per list row, per horse
-# order-wrong state of a pair the list states adjacent (its order says nothing), per adjacent fact of that pair;
-# fitted on held-out list rows of the development races against masked paths
-P_WRONG_IN, P_WRONG_STAY = 3e-3, 0.98
+P_WRONG_IN, P_WRONG_STAY = 3e-3, 0.98  # order-wrong chain per adjacent pair fact
 # a slot read whose number has a dropped-digit partner (1 <-> 11, 12, ...) is the partner: the list's one-row flickers
 P_DROP = 1e-3
 P_AHEAD_UNSEEN = 0.25  # start solve: P(an undetected horse is ahead of a detection) before any path exists

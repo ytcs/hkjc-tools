@@ -50,8 +50,7 @@ def test_clock_f0_moves_back_by_the_measured_lag_only(tmp_path):
 
 
 def test_door_hue_bands_separate_doors_from_turf_banner_and_sky():
-    # (H, S, V) measured on start films: sunlit doors (ST 2025-07-13 R8), shaded teal doors (HV 2024-05-01 R5),
-    # shaded turf (ST 2025-07-13 R8), sunlit turf, the blue banner and night trees (HV 2026-11-04 R3)
+    # (H, S, V) samples: sunlit doors, shaded teal doors, shaded turf, sunlit turf, blue banner, night trees
     px = np.array([[[83, 141, 85], [101, 131, 77], [48, 109, 108], [44, 89, 179], [113, 223, 68], [112, 210, 51]]])
     green, teal = (start.door_mask(px.astype(np.uint8), hue).ravel().tolist() for hue in start.DOOR_HUES)
     assert green == [True, False, True, False, False, False]

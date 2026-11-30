@@ -216,7 +216,7 @@ def test_video_grid_keep_drops_off_grid_reencodes():
     (on-grid start not yielded) is the only copy of its tick and is kept."""
     from hkjc.recon import video
 
-    ticks = [k * 5 + o for k in range(60, 100) for o in (2, 4)]  # residues {2, 4} (HV 04-22 phase)
+    ticks = [k * 5 + o for k in range(60, 100) for o in (2, 4)]  # residues {2, 4}
     idx = sorted(ticks + [400, 500])
     keep = video.grid_keep(idx)
     assert [i for i, k in zip(idx, keep) if not k] == [400, 500]
@@ -227,11 +227,9 @@ def test_video_grid_keep_drops_off_grid_reencodes():
 
 
 def test_video_keyframe_reencode_after_live_film_gets_its_tick_time():
-    """ST 2024-12-29 R8: 93 frames of live start film pass the render gate (every frame differs), then
-    the render ticks at residues {1, 3} and every 50th frame (a video keyframe, residue 0) re-encodes
-    the previous tick past the de-dup tolerance. The film outvotes the grid over all frames; the
-    cadence vote still finds it, the re-encodes are dropped, and every kept render frame is stamped
-    with the time of the tick it shows (tick k starts at 1 + floor(2.5 k) and shows 0.75 + 2.5 k)."""
+    """Leading live film passes the render gate (every frame differs), then the 10 Hz render ticks at
+    residues {1, 3} with periodic keyframe re-encodes (residue 0). The cadence vote recovers the grid,
+    re-encodes are dropped, and kept render frames get stamped with their tick time."""
     from hkjc.recon import video
 
     film = list(range(121, 214))
@@ -275,11 +273,7 @@ def _build(tmp_path, monkeypatch, idx):
 
 
 def test_video_live_film_before_the_render_is_not_cached(tmp_path, monkeypatch):
-    """Live start film that passes the render gate (5 of 329 replays) changes on every frame; the
-    render changes every 2-3 frames. Film frames are never cached: ST 2024-12-29 R8 (93 film frames,
-    a render-gate dropout, the render at {1, 3} from an off-grid first frame), HV 2023-10-29 R6 (a
-    static gate shot that the de-dup thins to 2-3 frame gaps, a dropout inside the film) and
-    ST 2025-01-05 R6 (only 8 frames between the film and the render)."""
+    """Leading live start film passing the render gate is dropped before caching across varying film gaps."""
     st8_film = list(range(121, 204)) + [205, 206, 207, 208, 210, 211, 212, 213]
     st8_render = [272] + _render_stream(273, 900)
     hv6_film = [5, 6, 8, 11, 13, 15, 18, 20, 22, 24, 26] + list(range(27, 88)) + list(range(95, 130))

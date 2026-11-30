@@ -49,8 +49,7 @@ and the labelled-versus-clutter balance stays with P(horse) and the kinematic te
 tracklets, so CT is split over the tracklet's segments additively: segment k carries its own rows' evidence -2 L_kh
 plus its share a_k (of the tracklet's P(horse)-weighted scored rows) of CT_tau,h + 2 L_tau,h. A tracklet whose
 segments share one label costs exactly CT_tau,h however it is cut, and segments of a tracklet that changes avatar
-each keep their own read. RHO and EPS were fitted by maximum likelihood of q on development races the model never
-trained on, against the stored product's confident tracklet labels.
+each keep their own read.
 """
 
 from __future__ import annotations

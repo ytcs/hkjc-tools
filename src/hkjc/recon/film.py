@@ -84,9 +84,7 @@ def _detector():
 
 
 def _openvino_fp32(dev):
-    """The OpenVINO export compiled at FP32 on ``dev`` (the GPU plugin's FP16 default lost a marker
-    crossing). Not bit-identical to torch CPU: crossings within 0.02 s on 26 races. A missing device
-    raises (ultralytics would fall back silently)."""
+    """OpenVINO export compiled at FP32 on ``dev`` (FP16 can miss marker crossings). Raises if unavailable."""
     import openvino as ov
     from ultralytics import YOLO
 

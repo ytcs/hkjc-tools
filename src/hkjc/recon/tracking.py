@@ -137,8 +137,7 @@ SPLIT_TV = 0.30  # max-split silk distance above which a tracklet holds two hors
 
 NUMBER_WIN = 10  # confident number reads in the change window (~1 s at 10 Hz)
 NUMBER_SHARE = 0.8  # share of the window a new number needs to count as a switch
-NUMBER_RUN = 20  # ... and the new number must hold for this many reads after the cut (~2 s): discs
-# overlapping at the line give short misread bursts (HV 2026-11-18 R6: 8 reads of '3' on the #2 disc)
+NUMBER_RUN = 20  # reads (~2 s) the new number must hold after the cut (rejects short overlap misread bursts)
 
 
 def _same_cloth(a: int, b: int) -> bool:
