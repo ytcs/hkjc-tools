@@ -458,3 +458,197 @@ def evaluate(model: Model, seg_lab, extra_s=None, extra_l=None, X0=None, s_shift
     return st
 
 
+# ------------------------------------------------------------ observation-faithful lateral exclusion
+# In an occlusion gap an independent per-horse spline interpolates straight across the gap and can
+# momentarily pass through another horse's footprint. Jointly refining the final lateral modes under
+# each horse's exact banded posterior precision Al + a compactly supported C2 exclusion barrier over
+# gap pairs (gated by 1 - obs_i * obs_j, with observed nodes pinned to L0 and a gentle tether to
+# prevent free-end drift) smoothly routes unobserved gap segments around occupied lanes while leaving
+# along-track s, rail bounds, and directly observed close passes untouched.
+REPEL_S = 2.0  # m along-track half-width of body overlap
+REPEL_LAM = 40.0  # barrier weight (log-posterior units per full-overlap tick)
+REPEL_TETHER_SD = 1.5  # render units: soft tether to L0 preventing blind-end drift
+REPEL_OBS_PIN = 2000.0  # precision pinning directly observed ticks to L0
+REPEL_S_START = 50.0  # m from gate: exclude starting-stall scramble
+REPEL_D_END = 5.0  # m to finish: exclude post-wire pull-up
+_REPEL_RL_BOUNDS = (0.85, 1.55)  # render units: safe clamp for per-race clearance radius
+_REPEL_RL_DEFAULT = 1.20
+_REPEL_OBS_KER = np.array([0.25, 0.5, 1.0, 0.5, 0.25])
+
+
+def race_clearance_radius(S: np.ndarray, L: np.ndarray, in_race: np.ndarray, r_s: float = 1.5) -> float:
+    """Scale-free lateral body clearance radius (render units) = 0.78 * p15 abreast gap."""
+    nT = S.shape[1]
+    gaps = []
+    for t in range(0, nT, 5):
+        idx = np.flatnonzero(in_race[:, t] & np.isfinite(S[:, t]) & np.isfinite(L[:, t]))
+        if len(idx) < 2:
+            continue
+        ds = np.abs(S[idx, t][:, None] - S[idx, t][None, :])
+        dl = np.abs(L[idx, t][:, None] - L[idx, t][None, :])
+        ab = (ds < r_s) & ~np.eye(len(idx), dtype=bool)
+        if ab.any():
+            g = np.where(ab, dl, np.inf).min(axis=1)
+            gaps.extend(g[np.isfinite(g)].tolist())
+    if len(gaps) < 20:
+        return _REPEL_RL_DEFAULT
+    return float(np.clip(0.78 * float(np.percentile(gaps, 15)), *_REPEL_RL_BOUNDS))
+
+
+def _smooth_obs_weight(n_obs: np.ndarray) -> np.ndarray:
+    """Smooth [0, 1] observation density per horse x tick (1 when observed within +-0.2 s, 0 in gaps)."""
+    has = (np.nan_to_num(n_obs, nan=0.0) > 0).astype(float)
+    out = np.zeros_like(has)
+    for h in range(has.shape[0]):
+        out[h] = np.clip(np.convolve(has[h], _REPEL_OBS_KER, mode="same"), 0.0, 1.0)
+    return out
+
+
+def repel_lateral(
+    S: np.ndarray,
+    L0: np.ndarray,
+    Al: list[np.ndarray],
+    n_obs: np.ndarray,
+    in_race: np.ndarray,
+    width: float,
+    r_s: float = REPEL_S,
+    r_l: float | None = None,
+    lam: float = REPEL_LAM,
+    tether_sd: float = REPEL_TETHER_SD,
+    obs_pin: float = REPEL_OBS_PIN,
+) -> np.ndarray:
+    """Precision-weighted, observation-faithful lateral exclusion over occlusion gaps.
+
+    Minimizes ``0.5 sum_h (L_h - L0_h)' P_h (L_h - L0_h) + lam sum_{i<j,t} w_ij(t) max(0, 1 - v)^3``
+    subject to ``L in [L_MIN, width - L_MIN]``, where ``P_h = Al[h] + diag(1/tether_sd^2 + obs_pin*obs_w[h])``,
+    ``w_ij(t) = (1 - (ds/r_s)^2)^2 * (1 - obs_w[i,t] * obs_w[j,t])``, and ``v = sqrt(dL^2 + eps^2) / r_l``.
+    Solved via decoupled 3 x n banded-Cholesky majorization-minimization with projected backtracking.
+    """
+    from .. import nbk
+
+    nH, nT = S.shape
+    if nH < 2 or nT < 3:
+        return L0.copy()
+    if r_l is None:
+        r_l = race_clearance_radius(S, L0, in_race)
+    obs_w = _smooth_obs_weight(n_obs)
+
+    pi_l, pj_l, pt_l, pw_l, ps_l = [], [], [], [], []
+    for i in range(nH):
+        for j in range(i + 1, nH):
+            m = (
+                in_race[i]
+                & in_race[j]
+                & np.isfinite(S[i])
+                & np.isfinite(S[j])
+                & np.isfinite(L0[i])
+                & np.isfinite(L0[j])
+            )
+            ds = np.abs(S[i] - S[j])
+            dl = np.abs(L0[i] - L0[j])
+            gw = 1.0 - obs_w[i] * obs_w[j]
+            cand = m & (ds < r_s) & (dl < 2.5 * r_l) & (gw > 0.05)
+            if not cand.any():
+                continue
+            ts = np.flatnonzero(cand)
+            us = ds[ts] / r_s
+            ws = ((1.0 - us * us) ** 2) * gw[ts]
+            sgns = np.ones(len(ts), dtype=float)
+            for k_idx, tk in enumerate(ts):
+                lo, hi = max(0, tk - 15), min(nT, tk + 16)
+                diff = L0[i, lo:hi] - L0[j, lo:hi]
+                fin = diff[np.isfinite(diff)]
+                mean_d = float(np.mean(fin)) if len(fin) else 0.0
+                if abs(mean_d) > 1e-3:
+                    sgns[k_idx] = 1.0 if mean_d > 0 else -1.0
+                else:
+                    sgns[k_idx] = 1.0 if obs_w[i, tk] <= obs_w[j, tk] else -1.0
+            pi_l.append(np.full(len(ts), i, dtype=np.int32))
+            pj_l.append(np.full(len(ts), j, dtype=np.int32))
+            pt_l.append(ts.astype(np.int32))
+            pw_l.append(ws)
+            ps_l.append(sgns)
+
+    if not pi_l:
+        return L0.copy()
+    pi = np.concatenate(pi_l)
+    pj = np.concatenate(pj_l)
+    pt = np.concatenate(pt_l)
+    pw = np.concatenate(pw_l)
+    psgn = np.concatenate(ps_l)
+    if not np.any(np.abs(L0[pi, pt] - L0[pj, pt]) < r_l):
+        return L0.copy()
+
+    act_h = np.unique(np.concatenate([pi, pj]))
+    h_to_loc = {int(h): k for k, h in enumerate(act_h)}
+    li = np.array([h_to_loc[int(h)] for h in pi], dtype=np.int32)
+    lj = np.array([h_to_loc[int(h)] for h in pj], dtype=np.int32)
+    nA = len(act_h)
+    L0_a = L0[act_h].copy()
+    tether_prec = 1.0 / (tether_sd * tether_sd)
+    Al_a = []
+    for h in act_h:
+        ab = np.ascontiguousarray(Al[int(h)], np.float64).copy()
+        ab[0] += tether_prec + obs_pin * obs_w[int(h)]
+        Al_a.append(ab)
+
+    eps = 0.05 * r_l
+    lb, ub = L_MIN, max(L_MIN, width - L_MIN)
+
+    def eval_fn(L: np.ndarray, need_deriv: bool = True):
+        dL = L - L0_a
+        val = 0.0
+        grad = np.empty_like(L) if need_deriv else None
+        curv = np.zeros_like(L) if need_deriv else None
+        for k in range(nA):
+            Ad = _band_matvec(Al_a[k], dL[k])
+            val += 0.5 * float(dL[k] @ Ad)
+            if need_deriv:
+                grad[k] = Ad
+        diff = L[li, pt] - L[lj, pt]
+        v = np.sqrt(diff * diff + eps * eps) / r_l
+        act = v < 1.0
+        if act.any():
+            omv = 1.0 - v[act]
+            w_act = lam * pw[act]
+            val += float(np.sum(w_act * (omv**3)))
+            if need_deriv:
+                d_act = diff[act]
+                d_eff = np.where(np.abs(d_act) < 0.02 * r_l, psgn[act] * 0.02 * r_l, d_act)
+                g_pair = -3.0 * w_act * (omv * omv) / r_l * (d_eff / np.sqrt(d_eff * d_eff + eps * eps))
+                c_pair = 12.0 * w_act * omv / (r_l * r_l)
+                np.add.at(grad, (li[act], pt[act]), g_pair)
+                np.add.at(grad, (lj[act], pt[act]), -g_pair)
+                np.add.at(curv, (li[act], pt[act]), c_pair)
+                np.add.at(curv, (lj[act], pt[act]), c_pair)
+        return val, grad, curv
+
+    L = np.clip(L0_a.copy(), lb, ub)
+    for _ in range(25):
+        val, grad, curv = eval_fn(L, need_deriv=True)
+        step = np.empty_like(L)
+        for k in range(nA):
+            ab = Al_a[k].copy()
+            ab[0] += curv[k]
+            cf, ok = nbk.band_chol(ab)
+            step[k] = nbk.band_solve(cf, -grad[k]) if ok else 0.0
+        alpha = 1.0
+        accepted = False
+        val_try = val
+        while alpha >= 1e-3:
+            L_try = np.clip(L + alpha * step, lb, ub)
+            val_try, _, _ = eval_fn(L_try, need_deriv=False)
+            if val_try <= val - 1e-8:
+                L = L_try
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted or (val - val_try) < 1e-4:
+            break
+
+    L_out = L0.copy()
+    L_out[act_h] = L
+    return L_out
+
+
+

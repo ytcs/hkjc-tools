@@ -168,7 +168,23 @@ from .moves import (
 )
 from .orders import ListRows, Statements, _f_order, _hmm, _p_order, drop_partners, list_chains, list_rows, statements
 from .solver import Result, end_step, probability_output, solve
-from .state import Band, Model, Obs, State, _interp, _logdet, evaluate
+from .state import (
+    REPEL_D_END,
+    REPEL_LAM,
+    REPEL_OBS_PIN,
+    REPEL_S,
+    REPEL_S_START,
+    REPEL_TETHER_SD,
+    Band,
+    Model,
+    Obs,
+    State,
+    _interp,
+    _logdet,
+    evaluate,
+    race_clearance_radius,
+    repel_lateral,
+)
 
 __all__ = [
     "ABREAST_L",
@@ -270,6 +286,12 @@ __all__ = [
     "REFIT_SWEEPS",
     "REFIT_TOP",
     "REL_GATE",
+    "REPEL_D_END",
+    "REPEL_LAM",
+    "REPEL_OBS_PIN",
+    "REPEL_S",
+    "REPEL_S_START",
+    "REPEL_TETHER_SD",
     "Refit",
     "Result",
     "S0_SD",
@@ -335,7 +357,9 @@ __all__ = [
     "permutation_moves",
     "polish_candidates",
     "probability_output",
+    "race_clearance_radius",
     "read_costs",
+    "repel_lateral",
     "segment_base",
     "segment_moves",
     "segments",

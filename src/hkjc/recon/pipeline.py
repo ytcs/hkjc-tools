@@ -1791,6 +1791,7 @@ class RaceRun:
                                    st.tg, self.info.width)
                 res.state = core.evaluate(model, res.seg_lab, o_s, o_l, X0=st.S, s_shift=sh)
                 pf = self._core_paths(res, ev, model)
+        pf = self._repel_paths(pf, res.state, horses)
         pf = self._end_at_last_label(pf)
         pf, warp = self._official_retime(pf)
         if warp:
@@ -1806,6 +1807,26 @@ class RaceRun:
         fr, t = T["rows"][:, 0], T["t"]
         o = np.argsort(fr, kind="stable")
         return lambda f: np.interp(np.asarray(f, float), fr[o].astype(float), t[o])
+
+    def _repel_paths(self, paths: dict, st, horses: list[int]) -> dict:
+        """Apply observation-faithful lateral exclusion over occlusion gaps on the final paths."""
+        from . import core
+
+        col = {int(h): c for c, h in enumerate(horses)}
+        active = [h for h in horses if h in paths and len(paths[h].t) == len(st.tg)]
+        if len(active) < 2:
+            return paths
+        S = np.stack([paths[h].s for h in active], axis=0)
+        L0 = np.stack([paths[h].lat for h in active], axis=0)
+        n_obs = np.stack([paths[h].n_obs for h in active], axis=0)
+        Al = [st.Al[col[h]] for h in active]
+        in_race = (S > core.REPEL_S_START) & (S < float(self.info.distance) - core.REPEL_D_END)
+        L1 = core.repel_lateral(S, L0, Al, n_obs, in_race, float(self.info.width))
+        out = dict(paths)
+        for k, h in enumerate(active):
+            if not np.array_equal(L1[k], L0[k]):
+                out[h] = replace(paths[h], lat=L1[k])
+        return out
 
     def _end_at_last_label(self, paths) -> dict:
         """Stopped horses' paths end at their last labelled detection (no prior-only extension to the grid's end); one
