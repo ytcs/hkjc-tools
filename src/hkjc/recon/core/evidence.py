@@ -497,11 +497,21 @@ def miss_terms(ev: Evidence, pin, seg_lab):
     c_un = DET_RATE * pin * (-2.0 * np.log(1.0 - p))[None, :]
     c_lab = np.broadcast_to(DET_RATE * (-2.0 * np.log(p))[None, :], pin.shape)
     labd = np.zeros(pin.shape, bool)
-    fi = np.searchsorted(V["frames"], ev.fr)
+    fi = _view_frame_idx(ev)
     lab = seg_lab[ev.seg]
     m = lab >= 0
     labd[lab[m], fi[m]] = True
     return float(np.where(labd, c_lab, c_un).sum()), p, c_un, c_lab
+
+
+def _view_frame_idx(ev: Evidence) -> np.ndarray:
+    """Cached searchsorted(ev.view['frames'], ev.fr), keyed by view frames array identity."""
+    frames = ev.view["frames"]
+    cached = ev.__dict__.get("_view_fi")
+    if cached is None or cached[0] is not frames or cached[1] is not ev.fr:
+        cached = (frames, ev.fr, np.searchsorted(frames, ev.fr))
+        ev._view_fi = cached
+    return cached[2]
 
 
 def build_evidence(horses, T, members, pose, panel_h, silk_style, nums=None, silk=None, panel_w=None, bend=None,
@@ -653,9 +663,13 @@ def label_terms(ev: Evidence, seg_lab):
 
 def segment_base(ev: Evidence):
     """(segments,) label-independent part of a labelled segment's cost relative to clutter: horse prior minus
-    clutter over its detections, plus its chunks' within-chunk scatter."""
-    b = np.bincount(ev.seg, ev.horse_prior - ev.clutter, ev.n_seg)
-    return b + np.bincount(ev.ch_seg, ev.ch_scat, ev.n_seg)
+    clutter over its detections, plus its chunks' within-chunk scatter (cached by ch_scat identity)."""
+    cached = ev.__dict__.get("_seg_base")
+    if cached is not None and cached[0] is ev.ch_scat:
+        return cached[1]
+    b = np.bincount(ev.seg, ev.horse_prior - ev.clutter, ev.n_seg) + np.bincount(ev.ch_seg, ev.ch_scat, ev.n_seg)
+    ev._seg_base = (ev.ch_scat, b)
+    return b
 
 
 def mean_scatter(ev: Evidence) -> np.ndarray:

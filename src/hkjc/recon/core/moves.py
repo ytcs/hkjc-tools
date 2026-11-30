@@ -122,8 +122,12 @@ def insertion_moves(model: Model, st: State, lab):
     st_t, cnt = np.unique(np.round(lo[lab >= 0] * 5) / 5, return_counts=True)
     cuts = np.r_[tg[0], st_t[cnt >= 3], tg[-1] + 1.0]
     lab_det = lab[ev.seg]
-    frames = np.unique(ev.fr[lab_det >= 0])
-    ft = np.array([ev.t[ev.fr == f][0] for f in frames]) if len(frames) else np.zeros(0)
+    on_det = np.flatnonzero(lab_det >= 0)
+    if len(on_det):
+        frames, f_first = np.unique(ev.fr[on_det], return_index=True)
+        ft = ev.t[on_det[f_first]]
+    else:
+        frames, ft = np.zeros(0, int), np.zeros(0)
 
     def ranks_at(f):
         j = np.flatnonzero((ev.fr == f) & (lab_det >= 0))
@@ -180,6 +184,7 @@ class Refit:
         self.ex_s = extra_s if extra_s is not None and len(extra_s.h) else None
         self.ex_l = extra_l if extra_l is not None and len(extra_l.h) else None
         self.wt = statement_weights(St, st.pf, st.om, st.pw)
+        self._f0 = self.wt * _f_order(model._stmt_delta(st.S), St.eps) if len(St.a) else np.zeros(0)
         self.order = np.argsort(ev.ch_seg, kind="stable")
         self.cb = np.r_[0, np.cumsum(np.bincount(ev.ch_seg, minlength=ev.n_seg))]
         self.memo, self.lmemo, self.ld0 = {}, {}, {}
@@ -345,6 +350,8 @@ class Refit:
         for h in hs:
             on[self.stq[h][0]] = True
         q = np.flatnonzero(on)
+        if S is self.st.S:
+            return float(self._f0[q].sum())
         k, w = m.st_k[q], m.st_w[q]
         d = S[St.a[q], k] * (1 - w) + S[St.a[q], k + 1] * w - S[St.b[q], k] * (1 - w) - S[St.b[q], k + 1] * w
         return float((self.wt[q] * _f_order(d, St.eps[q])).sum())
@@ -411,7 +418,7 @@ class Refit:
             # frozen-weight horse_quick misses the exact list-chain gain from turning the fault OFF
             m, St = self.model, self.model.St
             d = m._stmt_delta(S)
-            j_exact = list_chains(m.Lr, St, _p_order(d, St.eps)[1], m.H, d)[0] - st.parts["J_list"]
+            j_exact = list_chains(m.Lr, St, _f_order(d, St.eps), m.H, d)[0] - st.parts["J_list"]
             j_frozen = self.list_part(S, hs) - self.list_part(st.S, hs)
             dJ += j_exact - j_frozen
         return float(dJ + self.d_det(hs, new, S, L))
@@ -467,7 +474,7 @@ class Refit:
         if len(hs) and self.faulty_h[hs].any() and len(self.model.St.a):
             m, St = self.model, self.model.St
             d = m._stmt_delta(S)
-            dJ += list_chains(m.Lr, St, _p_order(d, St.eps)[1], m.H, d)[0] - st.parts["J_list"]
+            dJ += list_chains(m.Lr, St, _f_order(d, St.eps), m.H, d)[0] - st.parts["J_list"]
         else:
             dJ += self.list_part(S, hs) - self.list_part(S0, hs)
         return float(dJ + self.d_det(hs, new, S, L))
@@ -524,21 +531,21 @@ class Refit:
         if lp > LIST_EXACT * LIST_RATE or faulty:
             m, St = self.model, self.model.St
             d = m._stmt_delta(S)
-            j_lc, pf, om, pw = list_chains(m.Lr, St, _p_order(d, St.eps)[1], m.H, d)
+            j_lc, pf, om, pw = list_chains(m.Lr, St, _f_order(d, St.eps), m.H, d)
             lp_ex = j_lc - st.parts["J_list"]
             if sweeps and (lp > LIST_EXACT * LIST_RATE or lp_ex - lp < -MIN_GAIN):
                 dJ -= sum(cur[h][0] for h in hs)
                 for _it in range(min(LIST_EM, 2)):
                     if _it > 0:
                         d = m._stmt_delta(S)
-                        _j, pf, om, pw = list_chains(m.Lr, St, _p_order(d, St.eps)[1], m.H, d)
+                        _j, pf, om, pw = list_chains(m.Lr, St, _f_order(d, St.eps), m.H, d)
                     wt2 = statement_weights(St, pf, om, pw)
                     for h in hs:
                         cur[h] = self.horse(h, segs[h], S, wt2)
                         S[h] = cur[h][2]
                 dJ += sum(cur[h][0] for h in hs)
                 d = m._stmt_delta(S)
-                lp_ex = list_chains(m.Lr, St, _p_order(d, St.eps)[1], m.H, d)[0] - st.parts["J_list"]
+                lp_ex = list_chains(m.Lr, St, _f_order(d, St.eps), m.H, d)[0] - st.parts["J_list"]
             lp = lp_ex
         dJ += lp
         return float(dJ + self.d_det(hs, new, S, L))
@@ -802,7 +809,7 @@ def swap_moves(model: Model, st: State, lab):
     lo, hi = _seg_bounds(ev)
     st_t, cnt = np.unique(np.round(lo[lab >= 0] * 5) / 5, return_counts=True)
     cuts = np.r_[tg[0], st_t[cnt >= 3], tg[-1] + 1.0]
-    out = []
+    out, seen = [], {lab.tobytes()}
     has = st.has_obs
     for a in range(model.H):
         for b in range(a + 1, model.H):
@@ -828,7 +835,9 @@ def swap_moves(model: Model, st: State, lab):
                     new[ma] = b
                     new[mb] = a
                     _repair_exclusivity(ev, new, ma | mb)
-                    if not np.array_equal(new, lab) and not any(np.array_equal(new, o) for _d, o in out):
+                    key = new.tobytes()
+                    if key not in seen:
+                        seen.add(key)
                         out.append((f"swap #{ev.horses[a]}/#{ev.horses[b]} over {x0:.1f}-{x1:.1f} s", new))
     return out
 

@@ -88,3 +88,105 @@ def test_finish_line_x_matches_the_numpy_form():
         white = ((hsv[..., 1] < 70) & (hsv[..., 2] > 160)).mean(0)
         x = int(np.argmax(white))
         assert finishcam.line_x(img) == (x if white[x] > 0.6 else None)
+
+
+def test_band_inv_diag_matches_dense_inverse():
+    from scipy.linalg import cho_solve_banded, cholesky_banded
+
+    from hkjc.recon import nbk
+
+    rng = np.random.default_rng(7)
+    for n in (5, 25, 200):
+        # Strictly diagonally dominant SPD bandwidth-2 band
+        ab = np.zeros((3, n))
+        ab[1, :-1] = rng.uniform(-0.8, 0.8, n - 1)
+        ab[2, :-2] = rng.uniform(-0.4, 0.4, n - 2)
+        ab[0] = 4.0 + rng.uniform(0.1, 2.0, n)
+        c = cholesky_banded(ab, lower=True)
+        ref = np.diag(cho_solve_banded((c, True), np.eye(n)))
+        got = nbk.band_inv_diag(ab)
+        assert np.allclose(got, ref, rtol=1e-12, atol=1e-13)
+
+
+def test_segment_base_and_list_votes_cache_without_recomputing():
+    from unittest import mock
+
+    from hkjc.recon import core
+    from hkjc.recon.core import assignment as asgn
+    from hkjc.recon.core import evidence as evmod
+
+    t = np.arange(1.0, 10.0, 0.1)
+    rows = np.c_[np.arange(len(t)), np.full(len(t), 400.0), np.full(len(t), 200.0),
+                 np.full(len(t), 20.0), np.full(len(t), 20.0), np.full(len(t), 0.9)]
+    pose = dict(idx=np.arange(len(t), dtype=int),
+                edges=np.array([[i, i + 1, 1.0] for i in range(len(t) - 1)]),
+                kinds=np.array(["seq"] * (len(t) - 1)),
+                resid=np.full(len(t) - 1, 0.2))
+    ev = core.build_evidence(np.array([1, 2]), dict(rows=rows, t=t, s=16.0 * t, lat=np.full(len(t), 3.0)),
+                             [np.arange(len(t))], pose, 600.0, True, panel_w=960.0)
+    with mock.patch.object(evmod.np, "bincount", wraps=np.bincount) as bc:
+        b1 = core.segment_base(ev)
+        n1 = bc.call_count
+        b2 = core.segment_base(ev)
+        assert bc.call_count == n1 and b2 is b1
+        ev.ch_scat = core.mean_scatter(ev)
+        b3 = core.segment_base(ev)
+        assert bc.call_count > n1 and b3 is not b1
+
+    fr = np.unique(rows[:, 0])
+    leg = np.c_[fr, np.tile([1, 2, 0, 0, 0, 0, 0, 0], (len(fr), 1))]
+    Lr = core.list_rows(leg, lambda f: np.asarray(f, float) * 0.1 + 1.0, np.array([1, 2]))
+    m = core.Model(ev, Lr, np.arange(1.0, 10.0, 0.1), 20.0)
+    with mock.patch.object(asgn.np, "argsort", wraps=np.argsort) as ag:
+        v1 = core.list_votes(m, None, None)
+        c1 = ag.call_count
+        v2 = core.list_votes(m, None, None)
+        assert ag.call_count == c1 and np.array_equal(v1, v2)
+
+
+def test_refit_list_part_uses_precomputed_state_costs():
+    from unittest import mock
+
+    from hkjc.recon import core
+    from hkjc.recon.core import moves
+
+    t = np.arange(1.0, 10.0, 0.1)
+    rows, tt, ss, ll, who = [], [], [], [], []
+    for f, ti in enumerate(t):
+        for h, s0 in ((0, 100.0 + 16 * ti), (1, 96.0 + 16 * ti)):
+            rows.append([f, 400.0, 200.0 + 30 * h, 20.0, 20.0, 0.9])
+            tt.append(ti)
+            ss.append(s0)
+            ll.append(2.0 + h)
+            who.append(h)
+    rows, tt, ss, ll, who = map(np.array, (rows, tt, ss, ll, who))
+    pose = dict(idx=np.arange(len(t), dtype=int),
+                edges=np.array([[i, i + 1, 1.0] for i in range(len(t) - 1)]),
+                kinds=np.array(["seq"] * (len(t) - 1)),
+                resid=np.full(len(t) - 1, 0.2))
+    ev = core.build_evidence(np.array([1, 2]), dict(rows=rows, t=tt, s=ss, lat=ll),
+                             [np.flatnonzero(who == 0), np.flatnonzero(who == 1)], pose, 600.0, True, panel_w=960.0)
+    fr = np.unique(rows[:, 0])
+    leg = np.c_[fr, np.tile([1, 2, 0, 0, 0, 0, 0, 0], (len(fr), 1))]
+    Lr = core.list_rows(leg, lambda f: np.asarray(f, float) * 0.1 + 1.0, np.array([1, 2]))
+    m = core.Model(ev, Lr, np.arange(1.0, 10.0, 0.1), 20.0)
+    lab = np.array([who[ev.seg == k][0] for k in range(ev.n_seg)])
+    st = core.evaluate(m, lab)
+    rf = core.Refit(m, st, lab)
+    with mock.patch.object(moves, "_f_order", wraps=moves._f_order) as fo:
+        val = rf.list_part(st.S, [0, 1])
+        assert fo.call_count == 0
+    ref = rf.list_part(st.S.copy(), [0, 1])
+    assert abs(val - ref) < 1e-12
+
+
+def test_start_cell_means_matches_array_split():
+    from hkjc.recon import start
+
+    rng = np.random.default_rng(9)
+    for h, w in ((270, 480), (135, 241), (100, 103)):
+        m = (rng.random((h, w)) > 0.7).astype(np.float32)
+        rs, cs = start._split_bounds(h, start.NR), start._split_bounds(w, start.NC)
+        got = start._cell_means(m, rs, cs)
+        ref = np.array([[b.mean() for b in np.array_split(r, start.NC, axis=1)] for r in np.array_split(m, start.NR, axis=0)])
+        assert np.allclose(got, ref, rtol=1e-6, atol=1e-7)

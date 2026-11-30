@@ -30,7 +30,7 @@ from .constants import (
     cholesky_banded,
 )
 from .evidence import Evidence, Obs, _interp, chunk_obs, in_view, label_terms, miss_terms
-from .orders import ListRows, _p_order, list_chains, statement_weights, statements
+from .orders import ListRows, _f_order, _p_order, list_chains, statement_weights, statements
 
 
 class Band:
@@ -111,8 +111,10 @@ class State:
 
     def sd(self, A, cache=None):
         """Posterior sd of every horse on the grid (from the per-horse marginal bands); ``cache`` (dict keyed by the
-        band's id) reuses rows of bands seen before (the lateral solve's cached bands). Variances are solved every
-        SD_EVERY grid points and interpolated."""
+        band's id) reuses rows of bands seen before (the lateral solve's cached bands). Variances are sampled every
+        SD_EVERY grid points via exact O(n) Takahashi recursion and interpolated."""
+        from .. import nbk
+
         n = len(self.tg)
         idx = np.unique(np.r_[np.arange(0, n, SD_EVERY), n - 1])
         out = np.zeros((len(A), n))
@@ -120,10 +122,7 @@ class State:
             if cache is not None and id(ab) in cache and cache[id(ab)][0] is ab:
                 out[h] = cache[id(ab)][1]
                 continue
-            c = cholesky_banded(ab, lower=True)
-            e = np.zeros((n, len(idx)))
-            e[idx, np.arange(len(idx))] = 1.0
-            v = np.einsum("ij,ij->j", e, cho_solve_banded((c, True), e))
+            v = nbk.band_inv_diag(np.ascontiguousarray(ab, np.float64))[idx]
             out[h] = np.sqrt(np.interp(np.arange(n), idx, v))
             if cache is not None:
                 cache[id(ab)] = (ab, out[h].copy())
@@ -172,30 +171,39 @@ class Model:
                 val.append(self.st_vv[:, p] * self.st_vv[:, q])
         self.st_hidx = np.array(idx).reshape(10, -1)
         self.st_hval = np.array(val).reshape(10, -1)
+        if len(St.a):
+            self._st_hpos, self._st_hinv = np.unique(self.st_hidx.ravel(), return_inverse=True)
+        else:
+            self._st_hpos = np.zeros(0, int)
+            self._st_hinv = np.zeros(0, int)
+        # Precompute invariant physics + start-prior joint band (only diagonals 0, H, 2H are nonzero)
+        n = self.n
+        ab0 = np.zeros((2 * H + 1, H * n))
+        r0 = np.zeros(H * n)
+        p0 = self.phys_s + self.pri_s[0]
+        for d in range(3):
+            v = p0[d, : n - d]
+            ab0[d * H, : (n - d) * H] = np.repeat(v, H)
+        r0[:] = np.repeat(self.pri_s[1], H)
+        self._joint_prior_ab = ab0
+        self._joint_prior_r = r0
 
     # -- along-track: the joint system over all horses
     def _joint_base(self, obs: Obs):
-        H, n = self.H, self.n
-        B = Band(H * n, 2 * H)
-        r = np.zeros(H * n)
-        g = lambda k, h: k * H + h  # noqa: E731
-        k = np.arange(n)
-        for d in range(3):
-            v = self.phys_s[d, :n - d] + self.pri_s[0][d, :n - d]
-            for h in range(H):
-                B.add(g(k[:n - d] + d, h), g(k[:n - d], h), v)
-        for h in range(H):
-            r[g(k, h)] += self.pri_s[1]
+        H = self.H
+        ab = self._joint_prior_ab.copy()
+        r = self._joint_prior_r.copy()
         if len(obs.h):
             kk, w = _interp(self.tg, obs.t)
             a, b = (1 - w) / obs.sd, w / obs.sd
-            i0, i1 = g(kk, obs.h), g(kk + 1, obs.h)
-            B.add(i0, i0, a * a)
-            B.add(i1, i1, b * b)
-            B.add(i1, i0, a * b)
+            i0 = kk * H + obs.h
+            i1 = i0 + H
+            np.add.at(ab[0], i0, a * a)
+            np.add.at(ab[0], i1, b * b)
+            np.add.at(ab[H], i0, a * b)
             np.add.at(r, i0, a * obs.y / obs.sd)
             np.add.at(r, i1, b * obs.y / obs.sd)
-        return B.ab, r
+        return ab, r
 
     def _stmt_delta(self, X):
         St, k, w = self.St, self.st_k, self.st_w
@@ -207,21 +215,32 @@ class Model:
         """Joint mode of every horse's s under physics, observations and the weighted order factors (EM over the
         fault chains, Newton with line search). -> (X, J_s, J_list, pf, om, per-horse marginal bands, P(order wrong)
         per statement)."""
+        from .. import nbk
+
         H, n, St = self.H, self.n, self.St
         tc = time.process_time()
         A0, r0 = self._joint_base(obs)
         if X0 is None:
-            x = cho_solve_banded((cholesky_banded(A0, lower=True), True), r0)
+            # A0 is block-diagonal across horses (nonzero only on diagonals 0, H, 2H): solve H independent 3 x n bands
+            xm = np.empty((n, H))
+            ab_h = np.empty((3, n))
+            for h in range(H):
+                ab_h[0] = A0[0, h::H]
+                ab_h[1, :-1] = A0[H, h : (n - 1) * H + h : H]
+                ab_h[1, -1] = 0.0
+                ab_h[2, :-2] = A0[2 * H, h : (n - 2) * H + h : H]
+                ab_h[2, -2:] = 0.0
+                cf_h, _ok = nbk.band_chol(ab_h)
+                xm[:, h] = nbk.band_solve(cf_h, r0[h::H])
             if len(St.a) and len(obs.h):
                 # Place unobserved horses at the observed field's median s(t) so they start inside the
                 # active gradient region of the order factors rather than stranded on the prior's 16*t plateau
                 seen_h = np.zeros(H, bool)
                 seen_h[np.unique(obs.h)] = True
                 if (~seen_h).any() and seen_h.any():
-                    xm = x.reshape(n, H)
                     med = np.median(xm[:, seen_h], axis=1)
                     xm[:, ~seen_h] = med[:, None]
-                    x = xm.ravel()
+            x = xm.ravel()
         else:
             x = X0.T.ravel().copy()
         tc = _add_cpu("state: joint base", tc)
@@ -229,61 +248,77 @@ class Model:
         II, vv = self.st_II, self.st_vv
         ia0, ia1, ib0, ib1 = II.T
         m_st = len(St.a)
+        hpos, hinv = self._st_hpos, self._st_hinv
+        n_hpos = len(hpos)
+        a0_0 = A0[0]
+        a0_1 = A0[H, :-H]
+        a0_2 = A0[2 * H, : -2 * H] if n > 2 else np.zeros(0)
 
-        def delta(x):
-            return x[ia0] * (1 - w) + x[ia1] * w - x[ib0] * (1 - w) - x[ib1] * w
+        def a0_mv(v):
+            y = a0_0 * v
+            y[H:] += a0_1 * v[:-H]
+            y[:-H] += a0_1 * v[H:]
+            if n > 2:
+                y[2 * H :] += a0_2 * v[: -2 * H]
+                y[: -2 * H] += a0_2 * v[2 * H :]
+            return y
+
+        def delta(v):
+            return v[ia0] * (1 - w) + v[ia1] * w - v[ib0] * (1 - w) - v[ib1] * w
 
         def hess(cw):
             Hb = A0.copy()
             if m_st:
-                Hb += np.bincount(self.st_hidx.ravel(), (cw[None, :] * self.st_hval).ravel(),
-                                  Hb.size).reshape(Hb.shape)
+                Hb.ravel()[hpos] += np.bincount(hinv, (cw[None, :] * self.st_hval).ravel(), n_hpos)
             return Hb
 
         pf = np.zeros(len(self.Lr.tau))
         om = np.zeros((H, len(self.Lr.tau)))
         pw = np.zeros(m_st)
         wt = statement_weights(St, self.pf0, om, pw) if m_st else np.ones(0)
+        Ax = a0_mv(x)
+        d0 = delta(x) if m_st else None
         for em_it in range(EM_ROUNDS if m_st else 1):
             if m_st and (em_it > 0 or X0 is not None):
-                dl = delta(x)
-                _J, pf, om, pw = list_chains(self.Lr, St, _p_order(dl, St.eps)[1], H, dl)
+                _J, pf, om, pw = list_chains(self.Lr, St, _f_order(d0, St.eps), H, d0)
                 wt_new = statement_weights(St, pf, om, pw)
                 tc = _add_cpu("state: EM (fault chains)", tc)
                 if em_it > 1 and np.abs(wt_new - wt).max() < 1e-3:
                     break
                 wt = wt_new
             for _it in range(S_NEWTON_IT):
-                Ax = _band_matvec(A0, x)
                 gq = 2.0 * (Ax - r0)
                 q0 = float(x @ Ax) - 2.0 * float(r0 @ x)
                 grad = gq.copy()
                 obj = q0
                 cw = np.zeros(m_st)
                 if m_st:
-                    _p, f, gd, hd = _p_order(delta(x), St.eps)
+                    _p, f, gd, hd = _p_order(d0, St.eps)
                     obj += float((wt * f).sum())
                     grad += np.bincount(II.ravel(), ((wt * gd)[:, None] * vv).ravel(), len(x))
                     cw = 0.5 * wt * hd
-                step = cho_solve_banded((cholesky_banded(hess(cw), lower=True), True), -0.5 * grad)
+                step = cho_solve_banded((cholesky_banded(hess(cw), lower=True, overwrite_ab=True), True), -0.5 * grad)
                 dec = float(-grad @ step)
                 if dec < 1e-6:
                     break
                 g1 = float(gq @ step)
-                g2 = float(step @ _band_matvec(A0, step))
+                A_step = a0_mv(step)
+                g2 = float(step @ A_step)
                 ds = delta(step) if m_st else None
-                d0 = delta(x) if m_st else None
                 lam, on = 1.0, np.inf
                 while lam > 1e-4:
                     on = q0 + lam * g1 + lam * lam * g2
                     if m_st:
-                        on += float((wt * _p_order(d0 + lam * ds, St.eps)[1]).sum())
+                        on += float((wt * _f_order(d0 + lam * ds, St.eps)).sum())
                     if on <= obj:
                         break
                     lam *= 0.5
                 if on > obj:
                     break
                 x = x + lam * step
+                Ax = Ax + lam * A_step
+                if m_st:
+                    d0 = d0 + lam * ds
                 if obj - on < 1e-4:
                     break
             tc = _add_cpu("state: Newton", tc)
@@ -292,12 +327,11 @@ class Model:
         J_list = 0.0
         hd = np.zeros(m_st)
         if m_st:
-            dl = delta(x)
-            _p, f, _g, hd = _p_order(dl, St.eps)
-            J_list, pf, om, pw = list_chains(self.Lr, St, f, H, dl)
+            _p, f, _g, hd = _p_order(d0, St.eps)
+            J_list, pf, om, pw = list_chains(self.Lr, St, f, H, d0)
             wt = statement_weights(St, pf, om, pw)
         ld = _logdet(hess(0.5 * wt * hd))[0]
-        J_s = float(x @ _band_matvec(A0, x)) - 2.0 * float(r0 @ x) + self._const_s(obs) + ld - H * self.ld_prior_s
+        J_s = float(x @ Ax) - 2.0 * float(r0 @ x) + self._const_s(obs) + ld - H * self.ld_prior_s
         # per-horse marginal bands: own physics, prior, observations + the order factors' curvature on its nodes
         As = []
         for h in range(H):

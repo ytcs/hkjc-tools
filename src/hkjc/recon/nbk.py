@@ -54,6 +54,30 @@ def band_solve(c, r):
 
 
 @njit(cache=True)
+def band_inv_diag(ab):
+    """Exact diagonal of A^{-1} for a 3 x n symmetric lower-banded SPD matrix via Takahashi recursion."""
+    n = ab.shape[1]
+    c, ok = band_chol(ab)
+    d = np.empty(n)
+    if not ok:
+        d[:] = np.nan
+        return d
+    z1 = np.zeros(n)  # Z_{j, j+1}
+    z2 = np.zeros(n)  # Z_{j, j+2}
+    for j in range(n - 1, -1, -1):
+        c0 = c[0, j]
+        inv_c0 = 1.0 / c0
+        l1 = c[1, j] * inv_c0 if j + 1 < n else 0.0
+        l2 = c[2, j] * inv_c0 if j + 2 < n else 0.0
+        v2 = -(l1 * z1[j + 1] + l2 * d[j + 2]) if j + 2 < n else 0.0
+        v1 = -(l1 * d[j + 1] + l2 * z1[j + 1]) if j + 1 < n else 0.0
+        z2[j] = v2
+        z1[j] = v1
+        d[j] = inv_c0 * inv_c0 - l1 * v1 - l2 * v2
+    return d
+
+
+@njit(cache=True)
 def band_matvec(ab, x):
     n = x.shape[0]
     y = ab[0] * x
@@ -423,6 +447,9 @@ def kin_costs_coord(A_all, X_all, ch_offs, ch_k, ch_w, ch_y, ch_inv_sd, seg_lo, 
     ab_d = np.empty((3, n))
     r_d = np.empty(n)
     own = np.empty(S, np.int64)
+    own_pos = np.empty(S, np.int64)
+    own_d = np.empty(S)
+    own_ok = np.empty(S, np.bool_)
     ov = np.empty(S, np.int64)
 
     for h in range(H):
@@ -461,90 +488,79 @@ def kin_costs_coord(A_all, X_all, ch_offs, ch_k, ch_w, ch_y, ch_inv_sd, seg_lo, 
             if j + 2 < n:
                 c[2, j] = Ah[2, j] / s
 
+        # Precompute single-segment downdate scalars once per owned segment (shared by leave-one-out & n_ov==1)
         n_own = 0
         for k in range(S):
+            own_pos[k] = -1
             if lab[k] == h and ch_offs[k + 1] > ch_offs[k]:
                 own[n_own] = k
-                n_own += 1
-
-        for k in range(S):
-            i0 = ch_offs[k]
-            i1 = ch_offs[k + 1]
-            if i1 <= i0 or forbid[k, h]:
-                continue
-            if lab[k] == h:
-                # Leave segment k out for its owner
+                own_pos[k] = n_own
                 for row in range(3):
                     for j in range(n):
                         ab[row, j] = Ah[row, j]
                 for j in range(n):
                     r[j] = r0[j]
-                dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, -1.0)
+                dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, ch_offs[k], ch_offs[k + 1], -1.0)
+                val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
+                own_d[n_own] = val
+                own_ok[n_own] = ok
+                if not forbid[k, h]:
+                    if ok:
+                        out[k, h] += -val
+                    else:
+                        for j in range(n):
+                            ab[0, j] += 1e-6
+                        val2, ok2 = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
+                        if ok2:
+                            out[k, h] += -val2
+                n_own += 1
+
+        for k in range(S):
+            i0 = ch_offs[k]
+            i1 = ch_offs[k + 1]
+            if i1 <= i0 or forbid[k, h] or lab[k] == h:
+                continue
+            # Find h's owned segments overlapping segment k
+            lo_k = seg_lo[k]
+            hi_k = seg_hi[k]
+            n_ov = 0
+            for idx_o in range(n_own):
+                jo = own[idx_o]
+                if seg_lo[jo] <= hi_k and seg_hi[jo] >= lo_k:
+                    ov[n_ov] = jo
+                    n_ov += 1
+            if n_ov == 0:
+                for row in range(3):
+                    for j in range(n):
+                        ab[row, j] = Ah[row, j]
+                for j in range(n):
+                    r[j] = r0[j]
+                dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
                 val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
                 if ok:
-                    out[k, h] += -val
-                else:
-                    # Fallback if downdate hits boundary: tiny ridge
-                    for j in range(n):
-                        ab[0, j] += 1e-6
-                    val2, ok2 = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
-                    if ok2:
-                        out[k, h] += -val2
+                    out[k, h] += val
             else:
-                # Find h's owned segments overlapping segment k
-                lo_k = seg_lo[k]
-                hi_k = seg_hi[k]
-                n_ov = 0
-                for idx_o in range(n_own):
-                    jo = own[idx_o]
-                    if seg_lo[jo] <= hi_k and seg_hi[jo] >= lo_k:
-                        ov[n_ov] = jo
-                        n_ov += 1
-                if n_ov == 0:
-                    for row in range(3):
-                        for j in range(n):
-                            ab[row, j] = Ah[row, j]
+                # Downdate overlapping owned segments, then score k against the downdated posterior
+                for row in range(3):
                     for j in range(n):
-                        r[j] = r0[j]
-                    dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
-                    val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
-                    if ok:
-                        out[k, h] += val
+                        ab_d[row, j] = Ah[row, j]
+                for j in range(n):
+                    r_d[j] = r0[j]
+                dc_d = 0.0
+                for idx_o in range(n_ov):
+                    jo = ov[idx_o]
+                    dc_d += _add_seg_chunks(ab_d, r_d, ch_k, ch_w, ch_y, ch_inv_sd, ch_offs[jo], ch_offs[jo + 1], -1.0)
+                if n_ov == 1:
+                    op = own_pos[ov[0]]
+                    d_o, ok_o = own_d[op], own_ok[op]
                 else:
-                    # Downdate overlapping owned segments, then score k against the downdated posterior
-                    for row in range(3):
-                        for j in range(n):
-                            ab_d[row, j] = Ah[row, j]
-                    for j in range(n):
-                        r_d[j] = r0[j]
-                    dc_d = 0.0
-                    for idx_o in range(n_ov):
-                        jo = ov[idx_o]
-                        dc_d += _add_seg_chunks(ab_d, r_d, ch_k, ch_w, ch_y, ch_inv_sd, ch_offs[jo], ch_offs[jo + 1], -1.0)
                     d_o, ok_o = _band_delta_inplace(ab_d, r_d, c, z, x, q0, ld0, dc_d)
-                    if ok_o:
-                        for row in range(3):
-                            for j in range(n):
-                                ab[row, j] = ab_d[row, j]
-                        for j in range(n):
-                            r[j] = r_d[j]
-                        dc_both = dc_d + _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
-                        d_both, ok_b = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc_both)
-                        if ok_b:
-                            out[k, h] += d_both - d_o
-                        else:
-                            # Fallback: score without downdate
-                            for row in range(3):
-                                for j in range(n):
-                                    ab[row, j] = Ah[row, j]
-                            for j in range(n):
-                                r[j] = r0[j]
-                            dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
-                            val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
-                            if ok:
-                                out[k, h] += val
+                if ok_o:
+                    dc_both = dc_d + _add_seg_chunks(ab_d, r_d, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
+                    d_both, ok_b = _band_delta_inplace(ab_d, r_d, c, z, x, q0, ld0, dc_both)
+                    if ok_b:
+                        out[k, h] += d_both - d_o
                     else:
-                        # Fallback if downdate is non-PD: score against full posterior
                         for row in range(3):
                             for j in range(n):
                                 ab[row, j] = Ah[row, j]
@@ -554,3 +570,13 @@ def kin_costs_coord(A_all, X_all, ch_offs, ch_k, ch_w, ch_y, ch_inv_sd, seg_lo, 
                         val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
                         if ok:
                             out[k, h] += val
+                else:
+                    for row in range(3):
+                        for j in range(n):
+                            ab[row, j] = Ah[row, j]
+                    for j in range(n):
+                        r[j] = r0[j]
+                    dc = _add_seg_chunks(ab, r, ch_k, ch_w, ch_y, ch_inv_sd, i0, i1, 1.0)
+                    val, ok = _band_delta_inplace(ab, r, c, z, x, q0, ld0, dc)
+                    if ok:
+                        out[k, h] += val

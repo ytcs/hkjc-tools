@@ -120,22 +120,34 @@ def _rank_box_masks(strip: np.ndarray) -> list[np.ndarray]:
     return out
 
 
-def locate_tv_bar(strip: np.ndarray):
-    """Best ``(score, layout_name, dx, dy, fracs[4])`` for the TV running-order bar inside ``img[820:1000]``."""
-    ii = _rank_box_masks(strip)
+def _build_tv_grids():
     dx_g, dy_g = np.meshgrid(TV_DXS, TV_DYS, indexing="ij")
-    best = None
     sy0 = TV_STRIP_Y[0]
+    grids = []
     for name, (cx0, pitch, hw, by0, by1, _a, _b) in TV_LAYOUTS.items():
-        fr = []
+        slots = []
         for k in range(4):
             x0 = (cx0 + k * pitch - hw + dx_g).astype(int)
             x1 = (cx0 + k * pitch + hw + dx_g).astype(int)
             y0 = (by0 - sy0 + dy_g).astype(int)
             y1 = (by1 - sy0 + dy_g).astype(int)
-            integ = ii[k]
-            area = (x1 - x0) * (y1 - y0)
-            fr.append((integ[y1, x1] - integ[y0, x1] - integ[y1, x0] + integ[y0, x0]) / area)
+            slots.append((x0, x1, y0, y1, (x1 - x0) * (y1 - y0)))
+        grids.append((name, slots))
+    return grids
+
+
+_TV_GRIDS = _build_tv_grids()
+
+
+def locate_tv_bar(strip: np.ndarray):
+    """Best ``(score, layout_name, dx, dy, fracs[4])`` for the TV running-order bar inside ``img[820:1000]``."""
+    ii = _rank_box_masks(strip)
+    best = None
+    for name, slots in _TV_GRIDS:
+        fr = [
+            (ii[k][y1, x1] - ii[k][y0, x1] - ii[k][y1, x0] + ii[k][y0, x0]) / area
+            for k, (x0, x1, y0, y1, area) in enumerate(slots)
+        ]
         fr_a = np.array(fr)
         score = np.minimum(fr_a, 0.8).sum(0)
         i, j = np.unravel_index(np.argmax(score), score.shape)
@@ -262,13 +274,13 @@ def pairwise_agreement(tv_lr: ListRows, ren_lr: ListRows, deltas=np.arange(-3.0,
         return 1.0, 0
     # Precompute rank lookup per row for fast pairwise agreement
     ren_t = ren_lr.tau
-    ren_sl = ren_lr.slots
+    ren_pos = [{int(h): p for p, h in enumerate(rs) if h >= 0} for rs in ren_lr.slots]
+    tv_lists = [[int(h) for h in ts if h >= 0] for ts in tv_lr.slots]
     best_a, best_rows = -1.0, 0
     for d in deltas:
         idx = np.searchsorted(ren_t, tv_lr.tau + d)
         ok_n, tot_n, n_rows = 0, 0, 0
         for i, j in enumerate(idx):
-            # nearest render row within 0.6 s
             cand = []
             if j < len(ren_t):
                 cand.append(j)
@@ -279,10 +291,8 @@ def pairwise_agreement(tv_lr: ListRows, ren_lr: ListRows, deltas=np.arange(-3.0,
             j_best = min(cand, key=lambda q: abs(ren_t[q] - (tv_lr.tau[i] + d)))
             if abs(ren_t[j_best] - (tv_lr.tau[i] + d)) > 0.6:
                 continue
-            rs = ren_sl[j_best]
-            r_pos = {int(h): p for p, h in enumerate(rs) if h >= 0}
-            ts = tv_lr.slots[i]
-            common = [int(h) for h in ts if h >= 0 and int(h) in r_pos]
+            r_pos = ren_pos[j_best]
+            common = [h for h in tv_lists[i] if h in r_pos]
             if len(common) < 2:
                 continue
             n_rows += 1

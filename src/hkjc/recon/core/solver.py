@@ -57,7 +57,7 @@ class Result:
 
 
 def end_step(model: Model, lab, st: State, inits, look, extra_s=None, extra_l=None, s_shift=None, log=print,
-             partners=(), wholes=(), polish=None):
+             partners=(), wholes=(), polish=None, last_rf=None):
     """The final product's end step at the solve's best end. Whole-labelling candidates first: every complete
     labelling in ``wholes`` (the companion solve's final labelling, each start) gets a full state step (``look``); the
     lowest is kept when J falls by more than MIN_GAIN, then ``polish`` (the solve's bounded polish) descends from it.
@@ -86,6 +86,16 @@ def end_step(model: Model, lab, st: State, inits, look, extra_s=None, extra_l=No
             lab, st = polish(lab, st)
         log(f"   core: end step whole-labelling candidate: {n_ch} segments, J {j0:.1f} -> {best[1].J:.1f}, "
             f"polished to {st.J:.1f}")
+    rf = last_rf[0] if last_rf and last_rf[0].st is st and np.array_equal(last_rf[0].lab, lab) else None
+
+    def get_rf():
+        nonlocal rf
+        if rf is None or rf.st is not st or not np.array_equal(rf.lab, lab):
+            rf = Refit(model, st, lab, extra_s, extra_l, s_shift)
+            if last_rf is not None:
+                last_rf[:] = [rf]
+        return rf
+
     tried = set()
     for rnd in range(END_ROUNDS):
         parts = []
@@ -105,7 +115,7 @@ def end_step(model: Model, lab, st: State, inits, look, extra_s=None, extra_l=No
                         parts.append(new)
         if not parts:
             break
-        rf = Refit(model, st, lab, extra_s, extra_l, s_shift)
+        rf = get_rf()
         q = np.array([rf.score_quick(pm) for pm in parts])
         top = np.argsort(q, kind="stable")[:END_N]
         i = int(top[int(np.argmin([rf.score(parts[j], sweeps=False) for j in top]))])
@@ -119,7 +129,7 @@ def end_step(model: Model, lab, st: State, inits, look, extra_s=None, extra_l=No
         cands = [pm for _d, pm in segment_moves(model, lab, unaries(model, st, lab))]
         if not cands:
             break
-        rf = Refit(model, st, lab, extra_s, extra_l, s_shift)
+        rf = get_rf()
         oq = np.argsort([rf.score_quick(pm) for pm in cands], kind="stable")
         op = np.argsort([rf.score_p1(pm) for pm in cands], kind="stable")
         sel = list(dict.fromkeys([int(i) for i in oq[:REFIT_TOP - END_P1]] + [int(i) for i in op[:END_P1]]))
@@ -429,7 +439,8 @@ def solve(model: Model, start=(), extra_s=None, extra_l=None, s_shift=None, log=
         t0 = time.process_time()
         prt = [np.asarray(x) for x in partners if len(x) == ev.n_seg]
         lab, st = end_step(model, lab, st, [x for _n, x in inits[:len(vot)]], look, extra_s, extra_l, s_shift, log,
-                           prt, wholes=prt + [x for _n, x in inits], polish=lambda la, sa: descend(la, sa, []))
+                           prt, wholes=prt + [x for _n, x in inits], polish=lambda la, sa: descend(la, sa, []),
+                           last_rf=last_rf)
         log(f"   core: end step CPU s {time.process_time() - t0:.1f}")
     ms = MILP_STATS[n_milp0:]
     stopped = [(round(g, 4), round(w)) for stt, g, _nd, w in ms if stt == 1]

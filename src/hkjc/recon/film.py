@@ -36,13 +36,14 @@ def paint_lines(film, *, min_len=300):
     (yc = y at the image centre column), longest first."""
     import cv2
 
-    hsv = cv2.cvtColor(film, cv2.COLOR_BGR2HSV)
+    # Rows < 200 are zeroed out; cropping at 180 preserves the full (41, 41) blur support for rows >= 200.
+    y_crop = 180
+    hsv = cv2.cvtColor(film[y_crop:], cv2.COLOR_BGR2HSV)
     h, s, v = [hsv[..., i].astype(np.float32) for i in range(3)]
     grass = (h > 30) & (h < 90)
-    paint = (
-        (v - cv2.blur(v, (41, 41)) > 14) & (cv2.blur(s, (41, 41)) - s > 12) & grass
-    ).astype(np.uint8)
-    paint[:200] = 0  # rail / stands / clock overlay
+    sub = ((v - cv2.blur(v, (41, 41)) > 14) & (cv2.blur(s, (41, 41)) - s > 12) & grass).astype(np.uint8)
+    paint = np.zeros(film.shape[:2], np.uint8)
+    paint[200:] = sub[200 - y_crop :]
     lines = cv2.HoughLinesP(paint * 255, 1, np.pi / 360, 120, minLineLength=min_len, maxLineGap=25)
     if lines is None:
         return []

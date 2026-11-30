@@ -23,7 +23,7 @@ from .constants import (
     _MILP_MEMO,
     _add_cpu,
 )
-from .evidence import Evidence, segment_base
+from .evidence import Evidence, _view_frame_idx, segment_base
 from .state import Model, State, _interp
 
 def kin_costs(model: Model, st: State, seg_lab):
@@ -82,9 +82,6 @@ def list_votes(model: Model, st: State | None, seg_lab):
     out = np.zeros((S, H))
     if not len(L.tau):
         return out
-    fr, t, s = ev.fr, ev.t, ev.s
-    o = np.argsort(fr, kind="stable")
-    bnd = np.r_[0, np.flatnonzero(np.diff(fr[o])) + 1, len(o)]
     lab_det = seg_lab[ev.seg] if seg_lab is not None else None
     need = min(MAX_RANK, H)
     # a slot whose adjacent pair facts are in their order-wrong state places its horse uninformatively;
@@ -96,30 +93,42 @@ def list_votes(model: Model, st: State | None, seg_lab):
         adj = (~St.unl) & (~ext)
         for off in (0, 1):
             np.maximum.at(pws, (St.row[adj], St.slot[adj] + off), np.minimum(st.pw[adj], 0.80))
-    part = (L.partner if L.partner is not None else np.zeros((H, H), bool)).any(1)
-    eps_h = 1.0 - (1.0 - EPS_LIST) * (1.0 - P_DROP) ** part.astype(float)  # a read with a dropped-digit partner
-    # the list's frames (a row within 0.15 s), in frame order; their detections padded to the largest frame
-    fj, fr_row = [], []
-    for a, b in zip(bnd[:-1], bnd[1:]):
-        j = o[a:b]
-        tf = t[j[0]]
-        r = int(np.argmin(np.abs(L.tau - tf)))
-        if abs(L.tau[r] - tf) > 0.15:
-            continue
-        fj.append(j)
-        fr_row.append(r)
-    if not fj:
+    # Cache static frame-to-list-row alignment per (ev, L) identity
+    lv_cache = model.__dict__.get("_lv_static")
+    if lv_cache is None or lv_cache[0] is not L or lv_cache[1] is not ev:
+        part = (L.partner if L.partner is not None else np.zeros((H, H), bool)).any(1)
+        eps_h = 1.0 - (1.0 - EPS_LIST) * (1.0 - P_DROP) ** part.astype(float)
+        fr, t, s = ev.fr, ev.t, ev.s
+        o = np.argsort(fr, kind="stable")
+        bnd = np.r_[0, np.flatnonzero(np.diff(fr[o])) + 1, len(o)]
+        fj, fr_row = [], []
+        for a, b in zip(bnd[:-1], bnd[1:]):
+            j = o[a:b]
+            tf_i = t[j[0]]
+            r = int(np.argmin(np.abs(L.tau - tf_i)))
+            if abs(L.tau[r] - tf_i) > 0.15:
+                continue
+            fj.append(j)
+            fr_row.append(r)
+        if not fj:
+            lv_cache = (L, ev, None)
+        else:
+            F = len(fj)
+            nd = np.array([len(j) for j in fj])
+            D = int(nd.max())
+            jj = np.zeros((F, D), int)
+            dm = np.arange(D)[None, :] < nd[:, None]
+            for i, j in enumerate(fj):
+                jj[i, : len(j)] = j
+            rr = np.array(fr_row)
+            tf = t[jj[:, 0]]
+            sj = np.where(dm, s[jj], 0.0)
+            sl = L.slots[rr]
+            lv_cache = (L, ev, (eps_h, F, D, jj, dm, rr, tf, sj, sl))
+        model._lv_static = lv_cache
+    if lv_cache[2] is None:
         return out
-    F = len(fj)
-    nd = np.array([len(j) for j in fj])
-    D = int(nd.max())
-    jj = np.zeros((F, D), int)
-    dm = np.arange(D)[None, :] < nd[:, None]  # real detections
-    for i, j in enumerate(fj):
-        jj[i, :len(j)] = j
-    rr = np.array(fr_row)
-    tf = t[jj[:, 0]]
-    sj = np.where(dm, s[jj], 0.0)
+    eps_h, F, D, jj, dm, rr, tf, sj, sl = lv_cache[2]
     ok = 1.0 - (st.pf[rr] if st is not None else model.pf0[rr])  # (F,)
     omit = st.om[:, rr].T if st is not None else np.zeros((F, H))  # (F, H)
     if st is None or lab_det is None:
@@ -158,7 +167,6 @@ def list_votes(model: Model, st: State | None, seg_lab):
         cnt[:, :, 1:] = cnt[:, :, 1:] * (1 - p) + cnt[:, :, :-1] * p
         cnt[:, :, 0] *= 1 - p[:, :, 0]
     cnt /= np.maximum(cnt.sum(2, keepdims=True), 1e-300)
-    sl = L.slots[rr]  # (F, slots)
     for h in range(H):  # per runner its votes over the frames, accumulated in the frame loop's order (frame, slot)
         rows_v, rows_f, rows_q = [], [], []
         for q in range(need):
@@ -347,7 +355,7 @@ def unaries(model: Model, st: State, seg_lab):
     tc = _add_cpu("unaries: list votes", tc)
     U += segment_base(ev)[:, None] + ev.read_cost + ev.silk_cost
     if st.c_un is not None:  # detection terms: a labelled frame instead of a (possibly in-view) missed one
-        fi = np.searchsorted(ev.view["frames"], ev.fr)
+        fi = _view_frame_idx(ev)
         for h in range(model.H):
             U[:, h] += np.bincount(ev.seg, st.c_lab[h, fi] - st.c_un[h, fi], ev.n_seg)
     U[ev.forbid] = INF

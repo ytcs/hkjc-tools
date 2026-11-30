@@ -27,25 +27,42 @@ def door_mask(hsv: np.ndarray, hue: tuple[int, int]) -> np.ndarray:
     return (hsv[..., 0] >= hue[0]) & (hsv[..., 0] <= hue[1]) & (hsv[..., 1] > 60) & (hsv[..., 2] < 110)
 
 
+def _cell_means(m: np.ndarray, rs: list[tuple[int, int]], cs: list[tuple[int, int]]) -> np.ndarray:
+    """Mean of 2D float array ``m`` over precomputed ``np.array_split`` row/col spans (exact match)."""
+    ii = np.zeros((m.shape[0] + 1, m.shape[1] + 1), dtype=np.float64)
+    ii[1:, 1:] = m.cumsum(0).cumsum(1)
+    out = np.empty((len(rs), len(cs)), dtype=np.float64)
+    for ir, (r0, r1) in enumerate(rs):
+        dr = r1 - r0
+        for ic, (c0, c1) in enumerate(cs):
+            out[ir, ic] = (ii[r1, c1] - ii[r0, c1] - ii[r1, c0] + ii[r0, c0]) / (dr * (c1 - c0))
+    return out
+
+
+def _split_bounds(n: int, k: int) -> list[tuple[int, int]]:
+    q, rem = divmod(n, k)
+    offs = [0]
+    for i in range(k):
+        offs.append(offs[-1] + q + (1 if i < rem else 0))
+    return list(zip(offs[:-1], offs[1:]))
+
+
 def door_grid(path, nmax: int) -> np.ndarray:
     """(len(DOOR_HUES), T, NR, NC) closed-door fraction per grid cell of the first ``nmax`` frames, per hue band."""
     import av
     import cv2
 
     out = []
+    rs = cs = None
     with av.open(str(path)) as c:
         c.streams.video[0].thread_type = "AUTO"
         for i, fr in enumerate(c.decode(video=0)):
             if i >= nmax:
                 break
             hsv = cv2.cvtColor(fr.to_ndarray(format="bgr24")[::4, ::4], cv2.COLOR_BGR2HSV)
-            row = []
-            for hue in DOOR_HUES:
-                m = door_mask(hsv, hue).astype(np.float32)
-                row.append(
-                    [[b.mean() for b in np.array_split(r, NC, axis=1)] for r in np.array_split(m, NR, axis=0)]
-                )
-            out.append(row)
+            if rs is None:
+                rs, cs = _split_bounds(hsv.shape[0], NR), _split_bounds(hsv.shape[1], NC)
+            out.append([_cell_means(door_mask(hsv, hue).astype(np.float32), rs, cs) for hue in DOOR_HUES])
     return np.array(out, float).reshape(-1, len(DOOR_HUES), NR, NC).transpose(1, 0, 2, 3)
 
 
