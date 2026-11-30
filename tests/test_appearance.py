@@ -122,22 +122,3 @@ def test_scores_are_log_probabilities_over_runners_with_a_silk():
     assert np.allclose(np.exp(logp[good][:, has]).sum(1), 1.0, atol=1e-6)
     assert np.allclose(logit[good][:, has], lg[good])
     assert np.array_equal(np.argmax(logp[good][:, has], 1), np.argmax(lg[good], 1))
-
-
-def test_saved_ir_reproduces_the_in_memory_model_bitwise(tmp_path):
-    """The persisted IR keeps f32 weights: a run reading it gives the first (converting) run's outputs exactly."""
-    import pytest
-
-    ov = pytest.importorskip("openvino")
-    torch = pytest.importorskip("torch")
-    torch.manual_seed(0)
-    net = torch.nn.Sequential(torch.nn.Conv2d(3, 8, 3), torch.nn.ReLU(), torch.nn.Flatten(),
-                              torch.nn.Linear(8 * 14 * 14, 16)).eval()
-    x = torch.rand(2, 3, 16, 16)
-    xml = tmp_path / "toy_b2.xml"
-    first = A.ir_model(net, xml, x)
-    assert xml.exists() and xml.with_suffix(".bin").exists() and not list(tmp_path.glob("*.tmp.*"))
-    again = A.ir_model(net, xml, x)
-    core = ov.Core()
-    run = lambda m: core.compile_model(m, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})(x.numpy())[0]  # noqa: E731
-    assert np.array_equal(run(first), run(again))

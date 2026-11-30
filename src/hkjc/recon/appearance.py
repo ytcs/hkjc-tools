@@ -10,8 +10,8 @@ frozen ImageNet ResNet-18 (``resnet18.pth``). Per detection:
   decoder's pixels of every unique render frame).
 - features: a soft palette histogram (16 fixed colours in Lab, sigma 15, over a 3 x 2 grid of the crop,
   sqrt-normalised; 96) and the ResNet-18's layer3 average-pooled to 2 x 2 plus layer4's global average (1536, float16)
-  on the crop upsampled to 96 px (INTER_CUBIC). The ResNet runs through OpenVINO on the CPU at f32 in fixed batches of
-  ``BATCH``.
+  on the crop upsampled to 96 px (INTER_CUBIC). The ResNet runs in torch at f32 on ``_device()`` (CUDA under
+  ``HKJC_DEVICE=cuda``, else the CPU), in batches of ``BATCH``; the official silks' features take the same path.
 - the crop tower maps the standardised features to a 64-dim unit embedding; the silk tower maps each runner's
   official silk (composited on grey 128: the ResNet features of its 96 px resize, plus palette histograms of cap, body,
   sleeves and the whole silk) to another; logit = scale x cosine, ``logp`` = log-softmax of logit / T over the runners
@@ -242,71 +242,34 @@ def _norm_input(imgs_bgr96):
     return ((x - MEAN) / STD).transpose(0, 3, 1, 2)
 
 
-def _cnn_torch(head, imgs_bgr96):
-    """list of 96 x 96 BGR uint8 -> (n, 1536) float16 (torch, CPU)."""
+def _device():
+    """Torch device of the ResNet features: CUDA when ``HKJC_DEVICE`` is cuda and a GPU is present, else the CPU. On
+    CUDA, deterministic cuDNN and no TF32, so a run repeats itself and the f32 arithmetic stays close to the CPU's."""
+    import os
+
     import torch
 
+    if os.environ.get("HKJC_DEVICE", "cpu").startswith("cuda") and torch.cuda.is_available():
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def _cnn(head, imgs_bgr96):
+    """(n, 96, 96, 3) BGR uint8 -> (n, 1536) float16: the ResNet features on ``_device()``, in batches of BATCH."""
+    import torch
+
+    dev = _device()
+    head = head.to(dev)
     out = []
     with torch.no_grad():
         for i in range(0, len(imgs_bgr96), BATCH):
-            x = torch.from_numpy(_norm_input(np.stack(imgs_bgr96[i:i + BATCH])).copy())
-            out.append(head(x).numpy().astype(np.float16))
+            x = torch.from_numpy(_norm_input(np.stack(imgs_bgr96[i:i + BATCH])).copy()).to(dev)
+            out.append(head(x).cpu().numpy().astype(np.float16))
     return np.concatenate(out) if out else np.zeros((0, 1536), np.float16)
-
-
-_OV_CACHE: dict = {}
-
-
-def ir_model(head, ir_xml: Path, example):
-    """The OpenVINO model of ``head``: read from the IR at ``ir_xml`` when it exists, else converted and saved there
-    with f32 weights (``save_model`` compresses to FP16 by default, which would make every run after the first
-    differ from it). The IR is written under a temporary name and renamed, .bin before .xml, so a concurrent
-    reader never sees a partial pair."""
-    import os
-
-    import openvino as ov
-
-    core = ov.Core()
-    if ir_xml.exists() and ir_xml.with_suffix(".bin").exists():
-        return core.read_model(str(ir_xml))
-    om = ov.convert_model(head, example_input=example)
-    tmp = ir_xml.with_name(f"{ir_xml.stem}.{os.getpid()}.tmp.xml")
-    try:
-        ov.save_model(om, str(tmp), compress_to_fp16=False)
-        os.replace(tmp.with_suffix(".bin"), ir_xml.with_suffix(".bin"))
-        os.replace(tmp, ir_xml)
-    except OSError:
-        for p in (tmp, tmp.with_suffix(".bin")):
-            p.unlink(missing_ok=True)
-    return om
-
-
-def _cnn_openvino(head, threads):
-    """(n, 96, 96, 3) BGR uint8 -> (n, 1536) float16 through the ResNet graph compiled by OpenVINO (CPU, f32, fixed
-    batches of BATCH). Cached in-process and persisted as OpenVINO IR under MODEL_DIR."""
-    import openvino as ov
-    import torch
-
-    ir_xml = MODEL_DIR / f"resnet18_{_md5(MODEL_DIR / 'resnet18.pth')[:8]}_b{BATCH}.xml"
-    key = (str(ir_xml), int(threads))
-    net = _OV_CACHE.get(key)
-    if net is None:
-        om = ir_model(head, ir_xml, torch.zeros(BATCH, 3, 96, 96))
-        net = ov.Core().compile_model(om, "CPU", {"INFERENCE_PRECISION_HINT": "f32",
-                                                  "INFERENCE_NUM_THREADS": str(threads), "ENABLE_CPU_PINNING": False})
-        _OV_CACHE[key] = net
-
-    def run(imgs):
-        out = []
-        for i in range(0, len(imgs), BATCH):
-            x = _norm_input(imgs[i:i + BATCH])
-            nb = len(x)
-            if nb < BATCH:
-                x = np.concatenate([x, np.zeros((BATCH - nb,) + x.shape[1:], np.float32)])
-            out.append(net(np.ascontiguousarray(x))[0][:nb].astype(np.float16))
-        return np.concatenate(out) if out else np.zeros((0, 1536), np.float16)
-
-    return run
 
 
 def silk_inputs(head, paths):
@@ -331,7 +294,7 @@ def silk_inputs(head, paths):
         reg[2, 10:38, 21:30] = True
         reg[3] = True
         cols.append(np.concatenate([_palhist(L, reg[i] & m) for i in range(4)]))
-    return _cnn_torch(head, ims), np.array(cols, np.float32).reshape(-1, 64)
+    return _cnn(head, ims), np.array(cols, np.float32).reshape(-1, 64)
 
 
 def _towers():
@@ -389,22 +352,22 @@ def log_softmax_scores(logit, has, ok, T):
     return logp, full
 
 
-def produce(out, dets_path, silk_path, cache, runners, threads=1) -> str:
+def produce(out, dets_path, silk_path, cache, runners) -> str:
     """Write ``appearance.npz`` to ``out`` (path) for the detections in ``dets_path`` (their ``rows`` and panel
     ``box``), cropped from the run's frame cache ``cache`` (``video.FrameCache``); ``silk_path`` the run's silk.npz
-    (alignment guard); ``runners`` [(saddlecloth no, horse id, official silk GIF path or None)] in race order;
-    ``threads`` OpenVINO's threads. -> a log line."""
+    (alignment guard); ``runners`` [(saddlecloth no, horse id, official silk GIF path or None)] in race order.
+    -> a log line."""
     import torch
 
     prev = torch.get_num_threads()
     torch.set_num_threads(1)  # the towers' and the silk ResNet's float results do not depend on the process's threads
     try:
-        return _produce(out, dets_path, silk_path, cache, runners, threads)
+        return _produce(out, dets_path, silk_path, cache, runners)
     finally:
         torch.set_num_threads(prev)
 
 
-def _produce(out, dets_path, silk_path, cache, runners, threads):
+def _produce(out, dets_path, silk_path, cache, runners):
     import cv2
     import torch
 
@@ -418,12 +381,11 @@ def _produce(out, dets_path, silk_path, cache, runners, threads):
     n = len(rows)
     feat = np.zeros((n, 1536), np.float16)
     pal = np.zeros((n, 96), np.float32)
-    cnn = _cnn_openvino(head, threads)
     idx = np.flatnonzero(ok)
     for s in range(0, len(idx), CHUNK):
         ii = idx[s:s + CHUNK]
         pal[ii] = palette(crops[ii])
-        feat[ii] = cnn(np.stack([cv2.resize(crops[i], (96, 96), interpolation=cv2.INTER_CUBIC) for i in ii]))
+        feat[ii] = _cnn(head, np.stack([cv2.resize(crops[i], (96, 96), interpolation=cv2.INTER_CUBIC) for i in ii]))
     nos = np.array([r[0] for r in runners], int)
     hid = np.array([r[1] for r in runners])
     has = np.array([r[2] is not None for r in runners], bool)

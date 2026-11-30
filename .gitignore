@@ -11,12 +11,9 @@ data_cache/
 # Ultralytics YOLO training runs (weights/plots/configs; regenerable)
 runs/
 
-# model weights (trained/downloaded; not versioned), except the render appearance model the pipeline loads;
-# its OpenVINO IR is a cache the appearance stage regenerates
+# model weights (trained/downloaded; not versioned), except the render appearance model the pipeline loads
 models/*
 !models/render_appearance/
-models/render_appearance/*.bin
-models/render_appearance/*.xml
 !models/render_appearance/head.pt
 
 # internal dev workflow / scaffolding (kept locally, not end-user facing)

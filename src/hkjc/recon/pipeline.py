@@ -1100,7 +1100,7 @@ class RaceRun:
 
         runners = [(int(r.no), r.horse_id, silk_path(r.horse_id)) for r in self.info.runners]
         with self.out("appearance.npz") as fp:
-            msg = appearance.produce(fp, self.p("dets.npz"), self.p("silk.npz"), self.cache(), runners, _nproc())
+            msg = appearance.produce(fp, self.p("dets.npz"), self.p("silk.npz"), self.cache(), runners)
         self.log(msg)
 
     def identify(self):
