@@ -30,7 +30,7 @@ def test_shape_bias_keeps_the_boundaries_and_takes_the_line_metric_shape_between
     s = np.arange(0.0, 1650.0, 0.5)
     d0 = 1650.0 - s
     dw = d0 - 2.0 * np.sin(s / 300.0)  # the line metric puts render s ahead by 2 sin(s / 300)
-    monkeypatch.setattr(run, "_observed_dets", lambda: (np.zeros((len(s), 6)), np.zeros((len(s), 2)), None))
+    monkeypatch.setattr(run, "_observed_dets", lambda: (np.zeros((len(s), 6)), np.zeros((len(s), 2))))
     monkeypatch.setattr(run, "_rail_projection", lambda rows, X: (None, None, None, None, None))
     monkeypatch.setattr(run, "tick_metric", lambda rows, s_px, rf, m, w=0.0: {"d": dw if w else d0})
     bias = (np.array([450.0, 850.0, 1250.0, 1650.0]), np.array([1.0, -0.5, 0.3, 0.0]))

@@ -43,11 +43,11 @@ FLOOR_M = 8.0  # m: an unlisted horse this far ahead of the rearmost tight liste
 OFF_MAP_RUN = 100
 
 
-def _kinks(R, ch=KINK_CHORD, thr=KINK_DEG):
-    A = R[ch::ch] - R[:-ch:ch]
+def _kinks(R):
+    A = R[KINK_CHORD::KINK_CHORD] - R[:-KINK_CHORD:KINK_CHORD]
     h = np.degrees(np.arctan2(A[:, 1], A[:, 0]))
     dh = np.abs((np.diff(h) + 180) % 360 - 180)
-    return [int((i + 1) * ch) for i in np.flatnonzero(dh > thr)]
+    return [int((i + 1) * KINK_CHORD) for i in np.flatnonzero(dh > KINK_DEG)]
 
 
 def rail_checks(run) -> dict:
@@ -81,11 +81,11 @@ def rail_checks(run) -> dict:
     return out
 
 
-def _runs(idx, min_len=1):
+def _runs(idx):
     if len(idx) == 0:
         return []
     cut = np.flatnonzero(np.diff(idx) > 1) + 1
-    return [(int(r[0]), int(r[-1])) for r in np.split(idx, cut) if len(r) >= min_len]
+    return [(int(r[0]), int(r[-1])) for r in np.split(idx, cut)]
 
 
 def field_checks(run) -> dict:
@@ -198,13 +198,11 @@ def identity_checks(run) -> dict:
     return out
 
 
-def audit(run, stages=("rail", "field", "identity")) -> dict:
-    out = {}
-    if "rail" in stages:
-        out.update(rail_checks(run))
-    if "field" in stages and run.p("tracks.npz").exists():
+def audit(run) -> dict:
+    out = rail_checks(run)
+    if run.p("tracks.npz").exists():
         out.update(field_checks(run))
-    if "identity" in stages and run.p("paths_video.parquet").exists():
+    if run.p("paths_video.parquet").exists():
         out.update(identity_checks(run))
     return out
 

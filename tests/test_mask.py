@@ -320,7 +320,7 @@ def test_recon_reads_disc_numbers_and_detections_only_where_the_mask_applies():
     assert readers("self._observed_dets()") == ["_shape_bias", "observe"]
     # _evidence passes dets.npz to appearance.load only for the alignment check (row count and file md5, no boxes);
     # the appearance stage scores every detection upstream of observe (its rows are dets.npz rows, masked or not)
-    assert readers('self.p("dets.npz")') == ["_backfill_yolo", "_evidence", "appearance", "silk", "world_dets"]
+    assert readers('self.p("dets.npz")') == ["_evidence", "appearance", "silk", "world_dets"]
     assert {"rails", "silk", "detect", "appearance"} & RaceRun._downstream(READS_EVIDENCE) == set()
 
 
@@ -333,7 +333,7 @@ def test_withheld_detections_never_reach_tracking(tmp_path):
 
         def wd():  # dets.npz rows 0..4, all passing the gates
             run._wd_idx = np.arange(5)
-            return rows, np.zeros((5, 2)), np.zeros((5, 14)), None
+            return rows, np.zeros((5, 2)), None
 
         run.world_dets = wd
         with pytest.raises(FileNotFoundError):  # stops at the first artifact read after the withholding

@@ -315,11 +315,7 @@ def _tracks(sc, *, min_reads=4, y_tol=40.0):
             rl = rl[np.abs(rl[:, 3] - np.median(yl)) < 30]
             if len(rl) < 3:
                 continue
-            A = np.c_[rl[:, 0], np.ones(len(rl))]
-            coef = np.linalg.lstsq(A, rl[:, 2], rcond=None)[0]
-            res = np.abs(A @ coef - rl[:, 2])
-            keep = res < max(60.0, 2.5 * np.median(res))
-            coef = np.linalg.lstsq(A[keep], rl[keep, 2], rcond=None)[0]
+            coef = _robust_line(rl)
             inside = (r[:, 0] >= rl[:, 0].min() - 10) & (r[:, 0] <= rl[:, 0].max() + 10)
             on = (
                 inside

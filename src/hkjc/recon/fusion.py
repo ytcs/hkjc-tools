@@ -31,14 +31,7 @@ class Obs:
 
 @dataclass
 class Prior:
-    a_sd_s: float = 1.2  # m/s^2 longitudinal accel sd once galloping (|a| < ~2 m/s^2)
-    a_sd_start: float = 6.0  # m/s^2 during the standing start (0 -> ~16 m/s in ~3 s)
-    t_start: float = 6.0  # s: duration of the start phase (race clock)
-    a_sd_l: float = 0.25  # m/s^2 lateral accel sd
-    l_min: float = 0.3  # m: a horse centre is at least this far outside the racing rail
-    width: float = 30.0  # m: racing rail -> outer rail
-    vl_sd: float = 2.0  # lateral-velocity prior (m/s): sideways drift is slow
-    # no along-track velocity prior: the acceleration prior alone extrapolates at constant speed
+    a_sd_s: float = 1.2  # m/s^2 longitudinal accel sd for the written video-only tail
 
 
 @dataclass

@@ -7,7 +7,6 @@ with the camera poses.
 
 from __future__ import annotations
 
-import glob
 import os
 
 import numpy as np
@@ -33,13 +32,6 @@ def default_weights() -> str:
     ):  # ONNX: faster on CPU
         if os.path.exists(f):
             return f
-    for pat in (
-        "runs/**/htag_yolo_joint/**/weights/best.pt",
-        "**/htag_yolo_joint/**/weights/best.pt",
-    ):
-        c = glob.glob(pat, recursive=True)
-        if c:
-            return max(c, key=os.path.getmtime)
     raise FileNotFoundError("avatar detector weights not found (models/avv_avatar_yolo11n.pt)")
 
 
@@ -97,52 +89,6 @@ class AvatarDetector:
         keep = ~((cy > legend_row - 4) & (cy < legend_row + LEGEND_BAND))
         out = np.c_[cx, cy, xyxy[:, 2] - xyxy[:, 0], xyxy[:, 3] - xyxy[:, 1], cf, np.zeros(len(cf))]
         return out[keep]
-
-    def __call__(self, full_img, box, legend_row: int) -> np.ndarray:
-        """-> (N, 6) [cx, cy, w, h, conf, 0] in PANEL px. ``legend_row`` is panel-relative."""
-        # Full panel: horses are visible in the turf strip below the legend; detections inside the
-        # legend icon band are dropped (the detector fires on the silk icons).
-        half_x = full_img.shape[1] // 2
-        band = full_img[:, half_x:]
-        r = self.model.predict(band, conf=CONF, iou=IOU, imgsz=self.imgsz, verbose=False)[0]
-        if len(r.boxes) == 0:
-            return np.zeros((0, 6))
-        xyxy = r.boxes.xyxy.cpu().numpy()
-        cf = r.boxes.conf.cpu().numpy()
-        cx = (xyxy[:, 0] + xyxy[:, 2]) / 2 + half_x - box.x0
-        cy = (xyxy[:, 1] + xyxy[:, 3]) / 2 - box.y0
-        keep = (
-            ~((cy > legend_row - 4) & (cy < legend_row + LEGEND_BAND))
-            & (cy >= 0)
-            & (cy < box.y1 - box.y0)
-            & (cx >= 0)
-            & (cx < box.x1 - box.x0)
-        )
-        out = np.c_[cx, cy, xyxy[:, 2] - xyxy[:, 0], xyxy[:, 3] - xyxy[:, 1], cf, np.zeros(len(cf))]
-        return out[keep]
-
-
-def silk_hist(panel, det, bins: int = 12) -> np.ndarray:
-    """Normalised hue histogram (+ white/black bins) of the vivid/white pixels inside a detection box
-    — a rotation-invariant colour signature of the jockey silk/cap seen from above."""
-    import cv2
-
-    cx, cy, w, h = det[:4]
-    x0, x1 = int(max(0, cx - w / 2)), int(min(panel.shape[1], cx + w / 2 + 1))
-    y0, y1 = int(max(0, cy - h / 2)), int(min(panel.shape[0], cy + h / 2 + 1))
-    hsv = cv2.cvtColor(panel[y0:y1, x0:x1], cv2.COLOR_BGR2HSV).reshape(-1, 3).astype(int)
-    hh, s, v = hsv[:, 0], hsv[:, 1], hsv[:, 2]
-    turf = (hh > 28) & (hh < 60) & (s > 70) & (v > 60) & (v < 200)  # render turf
-    vivid = (s > 90) & (v > 70) & ~turf
-    white = (s < 40) & (v > 190)
-    black = v < 40
-    hist = np.zeros(bins + 2)
-    if vivid.any():
-        hist[:bins] = np.bincount((hh[vivid] * bins // 180).clip(0, bins - 1), minlength=bins)
-    hist[bins] = white.sum()
-    hist[bins + 1] = black.sum() * 0.3  # dark body/shadow is common to all: down-weight
-    t = hist.sum()
-    return hist / t if t > 0 else hist
 
 
 SILK_NH = 12  # hue bins (x2: pastel / vivid) of the silk feature

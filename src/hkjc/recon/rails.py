@@ -324,18 +324,24 @@ def fit_marker_grid(ss, resp, *, spacing_m=50.0, ppm_range=(14.0, 24.0), kmax=8,
     return float(ppm), float(sF), ks, ps
 
 
-def tick_events(fu, s_lead, odo):
-    """Odometer TICK events (V+10 -> V within 3 frames): (s_lead at the tick, V)."""
+def _tick_pairs(odo):
+    """Pairs (last, k) of consecutive valid odometer readings stepping V+10 -> V within 3 frames, plus cleaned array."""
     o = clean_odometer(odo)
-    ev_s, ev_v = [], []
-    last = None
+    pairs, last = [], None
     for k in range(len(o)):
         if np.isnan(o[k]):
             continue
         if last is not None and o[last] - o[k] == 10 and k - last <= 3:
-            ev_s.append(0.5 * (s_lead[last] + s_lead[k]))
-            ev_v.append(o[k])
+            pairs.append((last, k))
         last = k
+    return o, pairs
+
+
+def tick_events(fu, s_lead, odo):
+    """Odometer TICK events (V+10 -> V within 3 frames): (s_lead at the tick, V)."""
+    o, pairs = _tick_pairs(odo)
+    ev_s = [0.5 * (s_lead[a] + s_lead[b]) for a, b in pairs]
+    ev_v = [o[b] for _a, b in pairs]
     return np.array(ev_s), np.array(ev_v)
 
 
@@ -395,16 +401,9 @@ def time_local_shift(tf, d_lead, odo, *, res_m=None, min_ticks=None):
     slips per frame (up to ~+-28 m). -> (shift per frame, n_windows)"""
     res_m = TIME_RES_M if res_m is None else res_m
     min_ticks = TIME_MIN_TICKS if min_ticks is None else min_ticks
-    o = clean_odometer(odo)
-    et, er = [], []
-    last = None
-    for k in range(len(o)):
-        if np.isnan(o[k]):
-            continue
-        if last is not None and o[last] - o[k] == 10 and k - last <= 3:
-            et.append(0.5 * (tf[last] + tf[k]))
-            er.append(0.5 * (d_lead[last] + d_lead[k]) - o[k])
-        last = k
+    o, pairs = _tick_pairs(odo)
+    et = [0.5 * (tf[a] + tf[b]) for a, b in pairs]
+    er = [0.5 * (d_lead[a] + d_lead[b]) - o[b] for a, b in pairs]
     shift = np.zeros(len(tf))
     if len(er) < 2 * min_ticks:
         return shift, 0
@@ -477,17 +476,7 @@ def calibrate_distance_ticks(
     from scipy.interpolate import BSpline
     from scipy.optimize import least_squares
 
-    o = clean_odometer(odo)
-    ev_s, ev_v = [], []
-    last = None
-    for k in range(len(o)):
-        if np.isnan(o[k]):
-            continue
-        if last is not None and o[last] - o[k] == 10 and k - last <= 3:
-            ev_s.append(0.5 * (s_lead[last] + s_lead[k]))
-            ev_v.append(o[k])
-        last = k
-    ev_s, ev_v = np.array(ev_s), np.array(ev_v)
+    ev_s, ev_v = tick_events(fu, s_lead, odo)
     zone = (ev_v > 0) & (ev_v < 200)
     c_m = float(np.median((sF - ev_s[zone]) / ppm0 - ev_v[zone])) if zone.sum() >= 5 else np.inf
     # The tick convention c is measured per race on its own painted markers (Sha Tin ~ -3.2 m, HV ~ 0).

@@ -29,13 +29,8 @@ from .constants import (
     cho_solve_banded,
     cholesky_banded,
 )
-from .evidence import Evidence, Obs, chunk_obs, in_view, label_terms, miss_terms
+from .evidence import Evidence, Obs, _interp, chunk_obs, in_view, label_terms, miss_terms
 from .orders import ListRows, _p_order, list_chains, statement_weights, statements
-
-def _interp(tg, t):
-    x = (np.asarray(t, float) - tg[0]) / DT
-    k = np.clip(np.floor(x).astype(int), 0, len(tg) - 2)
-    return k, np.clip(x - k, 0.0, 1.0)
 
 
 class Band:
@@ -48,8 +43,7 @@ class Band:
     def add(self, i, j, v):
         i, j, v = np.broadcast_arrays(np.asarray(i), np.asarray(j), np.asarray(v, float))
         lo, hi = np.minimum(i, j), np.maximum(i, j)
-        w = np.where(i == j, v, v)  # symmetric: store the lower entry once per (i, j) pair given
-        np.add.at(self.ab, (hi - lo, lo), w)
+        np.add.at(self.ab, (hi - lo, lo), v)
 
 
 def _physics(n, a_sd, v_sd=None):
@@ -115,23 +109,18 @@ class State:
     obs_l: Obs = None
     has_obs: np.ndarray = None  # per horse: any observation
 
-    def sd(self, A, cache=None, factors=None):
+    def sd(self, A, cache=None):
         """Posterior sd of every horse on the grid (from the per-horse marginal bands); ``cache`` (dict keyed by the
-        band's id) reuses rows of bands seen before (the lateral solve's cached bands); ``factors`` (list) receives each
-        band's lower Cholesky factor (None where the cache answered). Variances are solved every SD_EVERY grid points
-        and interpolated."""
+        band's id) reuses rows of bands seen before (the lateral solve's cached bands). Variances are solved every
+        SD_EVERY grid points and interpolated."""
         n = len(self.tg)
         idx = np.unique(np.r_[np.arange(0, n, SD_EVERY), n - 1])
         out = np.zeros((len(A), n))
         for h, ab in enumerate(A):
             if cache is not None and id(ab) in cache and cache[id(ab)][0] is ab:
                 out[h] = cache[id(ab)][1]
-                if factors is not None:
-                    factors.append(None)
                 continue
             c = cholesky_banded(ab, lower=True)
-            if factors is not None:
-                factors.append(c)
             e = np.zeros((n, len(idx)))
             e[idx, np.arange(len(idx))] = 1.0
             v = np.einsum("ij,ij->j", e, cho_solve_banded((c, True), e))
@@ -141,13 +130,10 @@ class State:
         return out
 
 
-PART_CPU: dict = {}  # CPU s by part of the state step and the unaries, accumulated over the process (log only)
-
-
 class Model:
     """The objective's state step for one race: grid, priors, list statements."""
 
-    def __init__(self, ev: Evidence, L: ListRows, tg, width, s_ref=None, ext_orders=None):
+    def __init__(self, ev: Evidence, L: ListRows, tg, width, ext_orders=None):
         self.ev, self.Lr, self.tg = ev, L, tg
         self.H, self.n = len(ev.horses), len(tg)
         self.width = width
@@ -163,11 +149,10 @@ class Model:
         a_s = np.where(tg[1:-1] < T_LAUNCH, A_SD_START, np.where(tg[1:-1] < T_START, A_SD_SETTLE, A_SD_S))
         self.phys_s = _physics(self.n, a_s)
         self.phys_l = _physics(self.n, np.full(self.n - 2, A_SD_L), VL_SD)
-        m0 = 0.0 if s_ref is None else float(s_ref)
         at_gate = tg[0] < 0.5
         v0 = 0.0 if at_gate else V0
         v0_sd = V0_START_SD if at_gate else V0_SD
-        self.pri_s = _start_prior(self.n, m0 if at_gate else V0 * tg[0], 1.0 if at_gate else S0_SD, v0, v0_sd)
+        self.pri_s = _start_prior(self.n, 0.0 if at_gate else V0 * tg[0], 1.0 if at_gate else S0_SD, v0, v0_sd)
         self.pri_l = _start_prior(self.n, 0.5 * width, width, 0.0, VL_SD)
         self.ld_prior_s = _logdet(self.phys_s + self.pri_s[0])[0]
         self.ld_prior_l = _logdet(self.phys_l + self.pri_l[0])[0]
@@ -328,7 +313,7 @@ class Model:
                 np.add.at(As[h][1], kk[m], a[m] * b[m])
         if len(St.a):
             cw = 0.5 * wt * hd
-            for side, sgn in ((St.a, 1.0), (St.b, -1.0)):
+            for side in (St.a, St.b):
                 for h in np.unique(side):
                     m = side == h
                     np.add.at(As[h][0], k[m], cw[m] * (1 - w[m]) ** 2)
@@ -340,14 +325,12 @@ class Model:
     def _const_s(self, obs):
         """The quadratic objective's constant: sum y^2/sd^2 of the observations and the prior's m0, v0 terms."""
         c = float((obs.y**2 / obs.sd**2).sum()) if len(obs.h) else 0.0
-        _ab, r = self.pri_s
-        m0 = r[0] * 0  # the start prior's constant, per horse
         at_gate = self.tg[0] < 0.5
         sd0 = 1.0 if at_gate else S0_SD
         mm = 0.0 if at_gate else V0 * self.tg[0]
         v0 = 0.0 if at_gate else V0
         v0_sd = V0_START_SD if at_gate else V0_SD
-        return c + self.H * ((mm / sd0) ** 2 + (v0 / v0_sd) ** 2) + m0
+        return c + self.H * ((mm / sd0) ** 2 + (v0 / v0_sd) ** 2)
 
     def lat_one(self, t, y, sd):
         """One horse's lateral smoother (box-bounded) on its observations: -> (mode, J term, band)."""
@@ -400,15 +383,15 @@ def _band_matvec(ab, x):
 
 
 
-def _band_add_obs(ab, r, tg, t, y, sd, sign=1.0):
-    """Add (sign +1) or remove (-1) point observations to a per-horse 3 x n band and its right-hand side."""
+def _band_add_obs(ab, r, tg, t, y, sd):
+    """Add point observations to a per-horse 3 x n band and its right-hand side."""
     k, w = _interp(tg, t)
     a, b = (1 - w) / sd, w / sd
-    np.add.at(ab[0], k, sign * a * a)
-    np.add.at(ab[0], k + 1, sign * b * b)
-    np.add.at(ab[1], k, sign * a * b)
-    np.add.at(r, k, sign * a * y / sd)
-    np.add.at(r, k + 1, sign * b * y / sd)
+    np.add.at(ab[0], k, a * a)
+    np.add.at(ab[0], k + 1, b * b)
+    np.add.at(ab[1], k, a * b)
+    np.add.at(r, k, a * y / sd)
+    np.add.at(r, k + 1, b * y / sd)
 
 
 
@@ -430,8 +413,7 @@ def evaluate(model: Model, seg_lab, extra_s=None, extra_l=None, X0=None, s_shift
     sdl_cache = model.__dict__.setdefault("_sdl_cache", {})
     if len(sdl_cache) > 4000:
         sdl_cache.clear()
-    st.chol_s = []  # the along-track bands' Cholesky factors, shared with kin_costs
-    st.sdS, st.sdL = st.sd(As, factors=st.chol_s), st.sd(Al, cache=sdl_cache)
+    st.sdS, st.sdL = st.sd(As), st.sd(Al, cache=sdl_cache)
     tc = _add_cpu("state: sd", tc)
     st.pin = in_view(ev, Xs, Xl, st.sdS, st.sdL, model.tg)
     tc = _add_cpu("state: in_view", tc)

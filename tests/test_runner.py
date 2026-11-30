@@ -133,19 +133,6 @@ def test_background_cpu_stays_out_of_the_foreground_stage(tmp_path):
     assert 0.2 <= rec["features"]["cpu_s"] < 0.7  # its own worker's 0.3 s, not the reaped background stage's 1 s
 
 
-def test_yolo_backfilled_from_yolo_only_dets(tmp_path):
-    R = _run(tmp_path)
-    R.p("feats.npz").touch()
-    rows, hist = np.arange(12.0).reshape(2, 6), np.ones((2, 14))
-    np.savez_compressed(R.p("dets.npz"), rows=rows, hist=hist, box=np.zeros(4), source="yolo")
-    assert R.done("features")
-    z = np.load(R.p("yolo.npz"))
-    assert np.array_equal(z["rows"], rows) and np.array_equal(z["hist"], hist)
-    R.p("yolo.npz").unlink()
-    np.savez_compressed(R.p("dets.npz"), rows=rows, hist=hist, box=np.zeros(4), source="yolo+bgsub")
-    assert not R.done("features")  # map-difference blobs are mixed in: features must re-run
-
-
 def test_is_straight_survives_a_fold_back():
     from hkjc.recon import rails
 

@@ -130,11 +130,6 @@ DEPS = {
 METRIC_W = {"HV": 3.10}
 
 
-def _line_withheld(bnd, cum) -> bool:
-    """The official record (``official_boundaries``) has the line as its last boundary and no runner's time there."""
-    return bool(len(bnd)) and bnd[-1] == 0 and not any(np.isfinite(c[-1]) for c in cum.values())
-
-
 def upstream(stage: str) -> set:
     """Every stage ``stage`` depends on, transitively."""
     out, todo = set(), list(DEPS[stage])
@@ -177,15 +172,13 @@ def _feat_job(args):
 
         lt = p.shape[0]
         rs = circles.centres(p)
-        hist = [np.zeros(14) for _ in rs]
     else:
         lt = int(lrow)  # the race's stabilised legend row of this frame (video.stable_legend_rows)
         # the avatar detector's boxes (+ shadows) are masked too: the colour mask misses brown horses
         rs = _detect.AvatarDetector.drop_legend(raw, lt)  # raw: the detector pool's boxes
-        hist = [_detect.silk_hist(p, r) for r in rs]
     m = register.mask_boxes(register.world_mask(p, video.hud_mask(p, lt)), rs)
     f = register.extract(p, m, nfeat)
-    return int(i), lt, f, p.shape[:2], rs, hist
+    return int(i), lt, f, p.shape[:2], rs
 
 
 _DET = None
@@ -247,20 +240,7 @@ class RaceRun:
         return OUTPUTS[stage]
 
     def done(self, stage: str) -> bool:
-        if stage == "features":
-            self._backfill_yolo()
         return all(self.p(o).exists() for o in self.outputs(stage))
-
-    def _backfill_yolo(self):
-        """Run dirs made before features saved its detections: a YOLO-only dets.npz holds exactly
-        the yolo.npz rows and histograms, so recover the file instead of re-running features."""
-        y, d = self.p("yolo.npz"), self.p("dets.npz")
-        if y.exists() or not (self.p("feats.npz").exists() and d.exists()):
-            return
-        z = np.load(d)
-        if str(z["source"]) == "yolo":
-            with self.out("yolo.npz") as fp:
-                np.savez(fp, rows=z["rows"], hist=z["hist"])
 
     # stages that read only the videos/frame cache run CONCURRENTLY with the render chain; the
     # chain waits for one right before the first stage that depends on it (results identical)
@@ -558,13 +538,8 @@ class RaceRun:
                 shape=np.array(res[0][3]),
             )
         self._lrow_cache = None  # legend rows are read back from the new feats.npz
-        nb = 14  # silk_hist length
         with self.out("yolo.npz") as fp:
-            np.savez(
-                fp,
-                rows=np.array([[r[0], *b[:5]] for r in res for b in r[4]]).reshape(-1, 6),
-                hist=np.array([h for r in res for h in r[5]]).reshape(-1, nb),
-            )
+            np.savez(fp, rows=np.array([[r[0], *b[:5]] for r in res for b in r[4]]).reshape(-1, 6))
         if _STYLE == "circle":
             self._read_numbers(cache, res)
         _STYLE = "silk"
@@ -603,14 +578,13 @@ class RaceRun:
         cache = self.cache()
         x0, x1, y0, y1 = cache.box
         box = video.PanelBox(x0, x1, y0, y1)
-        z = np.load(self.p("yolo.npz"))
-        ry, hy = z["rows"], z["hist"]
+        ry = np.load(self.p("yolo.npz"))["rows"]
         yolo_med = (
             float(np.median(np.bincount(np.searchsorted(cache.idx, ry[:, 0]), minlength=len(cache))))
             if len(ry)
             else 0.0
         )
-        rb, hb = [], []
+        rb = []
         if yolo_med < 0.6 * self.info.n and self.render_style() != "circle":  # YOLO blind (AWT dirt)
             P = np.load(self.p("pose.npz"))
             k_of = {int(f): k for k, f in enumerate(P["idx"])}
@@ -631,18 +605,12 @@ class RaceRun:
                 )
                 for r in _detect.bgsub_blobs(p, back, video.hud_mask(p, lt)):
                     rb.append([i, *r[:5]])
-                    hb.append(_detect.silk_hist(p, r))
         rb = np.array(rb).reshape(-1, 6)
         # race-level switch: on turf YOLO alone (background-subtraction blobs add duplicates and
         # false positives); where YOLO is blind (AWT dirt: median ~1/frame) map-difference blobs join
-        if self.render_style() == "circle":  # disc detections only: numbers.npz stays row-aligned
-            rows, hists, src = ry, np.array(hy), "yolo"
-        elif yolo_med >= 0.6 * self.info.n:
-            rows, hists, src = ry, np.array(hy), "yolo"
+        if self.render_style() == "circle" or yolo_med >= 0.6 * self.info.n:
+            rows, src = ry, "yolo"
         else:
-            nb = 14  # silk_hist length
-            hy = np.array(hy).reshape(len(ry), nb) if len(ry) else np.zeros((0, nb))
-            hb = np.array(hb).reshape(len(rb), nb) if len(rb) else np.zeros((0, nb))
             keep = np.ones(len(rb), bool)
             for f in np.unique(rb[:, 0]):
                 jb = np.where(rb[:, 0] == f)[0]
@@ -652,9 +620,7 @@ class RaceRun:
                         rb[jb, 1][:, None] - a_[:, 1][None], rb[jb, 2][:, None] - a_[:, 2][None]
                     ).min(1)
                     keep[jb[dmin < 10.0]] = False
-            rows = np.vstack([ry, rb[keep]])
-            hists = np.vstack([hy, hb[keep]]) if len(hy) else hb[keep]
-            src = "yolo+bgsub"
+            rows, src = np.vstack([ry, rb[keep]]), "yolo+bgsub"
         self.log(
             f"   detect: YOLO median {yolo_med:.1f}/frame (field {self.info.n}) -> {src}; "
             f"{len(rows)} detections"
@@ -663,7 +629,6 @@ class RaceRun:
             np.savez_compressed(
                 fp,
                 rows=rows,
-                hist=hists,
                 box=np.array([box.x0, box.x1, box.y0, box.y1]),
                 source=src,
             )
@@ -801,15 +766,15 @@ class RaceRun:
         # only inside the HUD band: the render camera follows the field, so real horses also sit
         # near-static in the panel for long stretches
         keep &= ~((cnt[inv] >= 0.04 * nfr) & (rows[:, 2] < video.DISCLAIMER_ROWS + 20))
-        rows, hist = rows[keep], D["hist"][keep]
+        rows = rows[keep]
         self._wd_idx = np.where(keep)[0]  # dets.npz row index of each kept detection (silk lookup)
         G = P["G"][[k_of[int(f)] for f in rows[:, 0]]]
         X = np.einsum("nij,nj->ni", G, np.c_[rows[:, 1:3], np.ones(len(rows))])[:, :2]
-        return rows, X, hist, P
+        return rows, X, P
 
     def rails(self):
         img, cnt, to_px = self._map()
-        rows, X, _h, P = self.world_dets()
+        rows, X, P = self.world_dets()
         out = rails.extract_racing_rail(
             img, cnt, to_px, P["G"], tuple(P["shape"]), X, self.info.geometry.handedness
         )
@@ -1065,15 +1030,14 @@ class RaceRun:
                     odo=odo, d_lead=d_lead)
 
     def _observed_dets(self):
-        """observe's detections: world_dets less the mask's withheld detections (``self._wd_idx`` follows)
-        -> rows, X, hist"""
-        rows, X, hist, _P = self.world_dets()
+        """observe's detections: world_dets less the mask's withheld detections (``self._wd_idx`` follows) -> rows, X"""
+        rows, X, _P = self.world_dets()
         if self.mask.dets:  # evidence mask: withheld detections, as if the detector had missed them
             keep = ~np.isin(self._wd_idx, np.fromiter(self.mask.dets, int))
-            rows, X, hist = rows[keep], X[keep], hist[keep]
+            rows, X = rows[keep], X[keep]
             self._wd_idx = self._wd_idx[keep]
             self.log(f"   observe: {int((~keep).sum())} detections withheld by the mask")
-        return rows, X, hist
+        return rows, X
 
     def _rail_projection(self, rows, X):
         """-> (rail.npz, metric.npz, RailFrame, s_px, lat_px) of observe's detections"""
@@ -1086,7 +1050,7 @@ class RaceRun:
         return z, m, rf, s_px, lat_px
 
     def observe(self):
-        rows, X, hist = self._observed_dets()
+        rows, X = self._observed_dets()
         z, m, rf, s_px, lat_px = self._rail_projection(rows, X)
         mt = self.tick_metric(rows, s_px, rf, m)
         tick_s = self.tick_time()
@@ -1101,7 +1065,7 @@ class RaceRun:
                      "of its edge -> rejected")
         lat = (lat_px + lat0) / ppm_loc(s_px)
         g = lat > -self.LAT_GATE  # nothing races inside the racing rail
-        rows, d, lat, hist, X = rows[g], d[g], lat[g], hist[g], X[g]
+        rows, d, lat, X = rows[g], d[g], lat[g], X[g]
         det_idx = self._wd_idx[g]
         t = tick_s(rows[:, 0])
         frames = np.unique(rows[:, 0])
@@ -1130,7 +1094,6 @@ class RaceRun:
                 lat=lat,
                 t=t,
                 X=X,
-                hist=hist,
                 members=np.array(members + [None], dtype=object)[:-1],
                 odo_c=c,
                 film_delta=delta,
@@ -1226,15 +1189,12 @@ class RaceRun:
         leg[self.mask.legend_withheld(t), 1:] = 0
         return leg
 
-    def _finish_identity(self, T=None, mem=None):
+    def _finish_identity(self):
         """({tracklet index: number}, label-free fit) from the finish camera (1D registration of the
         tracklets' line-crossing times to the camera's gaps; tracklets ending < 30 m short are
-        extrapolated). A pure function of tracks.npz + finish.npz: called with no arguments it is
-        CACHED on their mtimes (the fuse stage's EM loop calls it repeatedly)."""
+        extrapolated). Cached on tracks.npz + finish.npz mtimes."""
         import copy
 
-        if T is not None:
-            return self._finish_identity_compute(T, mem)
         key = tuple(
             self.p(f).stat().st_mtime_ns if self.p(f).exists() else -1
             for f in ("tracks.npz", "finish.npz")
@@ -1600,7 +1560,7 @@ class RaceRun:
         import pickle
 
         res, fin, paths = self._core_product(product="video")
-        prior = fusion.Prior(width=self.info.width)
+        prior = fusion.Prior()
         self._write_paths({h: fusion.with_tail(p, prior) for h, p in paths.items()}, "paths_video.parquet")
         with self.out("fuse_video.pkl") as tmp, open(tmp, "wb") as fp:
             pickle.dump(dict(seg_lab=res.seg_lab, fin=fin, paths=paths, n_seg=len(res.seg_lab)), fp,
@@ -1608,20 +1568,15 @@ class RaceRun:
         self.log(f"   fuse_video: {len(paths)}/{self.info.n} horses")
 
     def _tv_cross_feed(self, ren_lr, horses, t_end: float):
-        """Non-redundant cross-feed TV broadcast evidence: running-order bar (pre-render start, disc races, and
-        corrupt-AVV-legend replacement) plus shot-pooled high-confidence side-on pairwise order facts."""
+        """Cross-feed TV broadcast running-order bar (pre-render start, disc races, and corrupt-legend replacement)."""
         from . import tvfeed
 
         cache_p = self.p("tvfeed.npz")
         if cache_p.exists():
             tv_bar = np.load(cache_p)["bar"]
         else:
-            full_p = Path("data_cache/video") / f"full_{self.info.date}_{self.info.race_no:02d}.mp4"
-            lag_s = 0.0
-            if self.p("start.npz").exists():
-                st_z = np.load(self.p("start.npz"))
-                if "lag_frames" in st_z and np.isfinite(float(st_z["lag_frames"])):
-                    lag_s = float(st_z["lag_frames"]) / FPS
+            full_p = replay_path(self.info.date, self.info.race_no, "full")
+            lag_s = self.clock_lag() / FPS
             res_tv = tvfeed.extract_tv_bar(full_p, lag_s, t_end, horses)
             tv_bar = res_tv["bar"]
             if full_p.exists():
@@ -1631,16 +1586,9 @@ class RaceRun:
         keep_fn = None if self.mask.legend is None else (lambda tau: ~self.mask.legend_withheld(tau))
         tv_lr = tvfeed.tv_bar_to_list_rows(tv_bar, horses, keep_fn=keep_fn)
         merged_lr, info = tvfeed.merge_legend_with_tv(ren_lr, tv_lr, horses)
-        ext = tvfeed.load_tv_sideon_orders(self.info.key, horses)
-        if len(ext["tau"]):
-            m_t = (ext["tau"] >= 2.0) & (ext["tau"] <= t_end)
-            ext = {k: v[m_t] for k, v in ext.items()}
-        if info["tv_used"] or len(ext["tau"]):
-            self.log(
-                f"   tvfeed: bar={info['mode']} (tv_rows={info['tv_used']}, agree={info['agree']}), "
-                f"side_on_orders={len(ext['tau'])}"
-            )
-        return merged_lr, ext
+        if info["tv_used"]:
+            self.log(f"   tvfeed: bar={info['mode']} (tv_rows={info['tv_used']}, agree={info['agree']})")
+        return merged_lr
 
     def _core_product(self, product, start=(), extra=(), s_shift=None, t_end=None, exclude=None):
         """One product of the core: evidence, list, grid, model; a solve without the finish camera, the camera's
@@ -1662,18 +1610,16 @@ class RaceRun:
         o = np.argsort(fr, kind="stable")
         tick = lambda f: np.interp(np.asarray(f, float), fr[o].astype(float), t[o])  # noqa: E731
         Lr = core.list_rows(self.legend_rows(), tick, horses)
-        Lr, ext_orders = self._tv_cross_feed(Lr, horses, float(t.max()))
+        Lr = self._tv_cross_feed(Lr, horses, float(t.max()))
         ts = [float(t.min()), float(t.max())]
         if len(Lr.tau):
             ts += [float(Lr.tau.min())]
-        if len(ext_orders["tau"]):
-            ts += [float(ext_orders["tau"].min()), float(ext_orders["tau"].max())]
         ex_s, ex_l = self._core_obs(extra, col)
         if len(ex_s.t):
             ts += [float(ex_s.t.min()), float(ex_s.t.max())]
         t0, t1 = min(ts), max(ts) if t_end is None else max(max(ts), t_end)
         tg = np.arange(t0, t1 + fusion.DT / 2, fusion.DT)
-        model = core.Model(ev, Lr, tg, self.info.width, ext_orders=ext_orders)
+        model = core.Model(ev, Lr, tg, self.info.width)
         start = tuple(x for x in start if len(x) == ev.n_seg)  # a start from other segments cannot be compared
 
         shared_state = {}
@@ -1685,7 +1631,7 @@ class RaceRun:
 
             ev_c = copy.copy(ev)
             ev_c.ch_scat = core.mean_scatter(ev)
-            model_c = core.Model(ev_c, Lr, tg, self.info.width, ext_orders=ext_orders)
+            model_c = core.Model(ev_c, Lr, tg, self.info.width)
             quiet = lambda *a, **k: None  # noqa: E731
             return (core.solve(model_c, log=quiet, polish=False, final=False, shared_state=shared_state, **kw).seg_lab,)
 
@@ -1852,7 +1798,7 @@ class RaceRun:
                 st = res.state
                 sh = lambda s, g=shape: np.interp(s, *g)  # noqa: E731
                 col = {int(h): c for c, h in enumerate(ev.horses)}
-                o_s, o_l = self._core_obs(offi + self.finish_observations(pf), col)
+                o_s, o_l = self._core_obs(offi + _fin, col)
                 model = core.Model(ev, core.list_rows(self.legend_rows(), self._tick_of_tracks(), ev.horses),
                                    st.tg, self.info.width)
                 res.state = core.evaluate(model, res.seg_lab, o_s, o_l, X0=st.S, s_shift=sh)
@@ -1900,11 +1846,6 @@ class RaceRun:
         """{horse: official finish time s} (empty where the mask withholds it)."""
         return self.info.official_finish()
 
-    def _official_place(self, h) -> int:
-        """Official placing of horse ``h`` (dead heats share one; unplaced after every placed horse)."""
-        pl_ = self.info.official_placing()
-        return pl_.get(h, max(pl_.values(), default=0) + 1)
-
     def _official_retime(self, paths):
         """Locally C1-warp each horse's last section onto its official finish time (delegated to calibration)."""
         return _cal.official_retime(paths, self.info, self.TIE_STEP)
@@ -1934,7 +1875,7 @@ class RaceRun:
         w = self.metric_w()
         if not w or bias is None:
             return bias
-        rows, X, _hist = self._observed_dets()
+        rows, X = self._observed_dets()
         _z, m, rf, s_px, _lat = self._rail_projection(rows, X)
         d0 = self.tick_metric(rows, s_px, rf, m)["d"]
         dw = self.tick_metric(rows, s_px, rf, m, w)["d"]

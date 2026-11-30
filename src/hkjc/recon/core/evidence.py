@@ -67,7 +67,7 @@ from .constants import (
 )
 
 
-def _interp_grid(tg, t):
+def _interp(tg, t):
     x = (np.asarray(t, float) - tg[0]) / DT
     k = np.clip(np.floor(x).astype(int), 0, len(tg) - 2)
     return k, np.clip(x - k, 0.0, 1.0)
@@ -414,11 +414,7 @@ def read_costs(seg, n_seg, horses, nums, touch):
 def silk_costs(seg, n_seg, horses, feat, proto_no, proto):
     """(segments x runners) -2 x the silk log-likelihood ratio of each segment's mean render signature against each
     runner's mapped official prototype (``silkmap``), segments with >= 10 silk features."""
-    from ..silkmap import SILK_LLR_A, SILK_LLR_B, SILK_LLR_CLIP, SILK_MAP
-
-    def collapse(a):
-        nh = (a.shape[-1] - 2) // 2
-        return np.concatenate([a[..., :nh] + a[..., nh:2 * nh], a[..., 2 * nh:]], -1)
+    from ..silkmap import SILK_LLR_A, SILK_LLR_B, SILK_LLR_CLIP, SILK_MAP, collapse
 
     Bm = np.asarray(SILK_MAP)
     q = {}
@@ -483,11 +479,7 @@ def in_view(ev: Evidence, S, L, sdS, sdL, tg):
     V = ev.view
     if not V or V["A"] is None:
         return np.zeros((S.shape[0], 0))
-    k, w = _interp_grid(tg, V["t"])
-
-    def at(X):
-        return X[:, k] * (1 - w) + X[:, k + 1] * w
-
+    k, w = _interp(tg, V["t"])
     from .. import nbk
 
     (x0, x1), (y0, y1) = V["x"], V["y"]
@@ -580,12 +572,6 @@ def build_evidence(horses, T, members, pose, panel_h, silk_style, nums=None, sil
 
 
 
-def _drop_partners(horses) -> np.ndarray:
-    """(H, H) bool: one runner's number is a single digit of the other's two-digit number (1 <-> 10..19, 2 <-> 12)."""
-    s = [str(int(h)) for h in horses]
-    return np.array([[a != b and (len(a) < len(b) and a in b or len(b) < len(a) and b in a) for b in s] for a in s])
-
-
 def chunk_obs(ev: Evidence, seg_lab, s_shift=None):
     """Observations of the labelled segments' chunks: (Obs s, Obs lat)."""
     h = seg_lab[ev.ch_seg]
@@ -672,9 +658,6 @@ def segment_base(ev: Evidence):
     clutter over its detections, plus its chunks' within-chunk scatter."""
     b = np.bincount(ev.seg, ev.horse_prior - ev.clutter, ev.n_seg)
     return b + np.bincount(ev.ch_seg, ev.ch_scat, ev.n_seg)
-
-
-_MILP_MEMO: dict = {}  # input digest -> labelling: an assignment already solved in this process is not solved again
 
 
 def mean_scatter(ev: Evidence) -> np.ndarray:

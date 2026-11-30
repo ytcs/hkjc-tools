@@ -78,8 +78,6 @@ def solve_linear(
     B_fix = pg.G[fix][0, 2] + 1j * pg.G[fix][1, 2]
     free = np.ones(2 * K, bool)
     free[[fix, K + fix]] = False
-    fidx = -np.ones(2 * K, int)
-    fidx[free] = np.arange(free.sum())
     known = np.zeros(2 * K, complex)
     known[fix], known[K + fix] = A_fix, B_fix
     Mfull = coo_matrix(

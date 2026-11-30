@@ -38,6 +38,14 @@ from .evidence import Evidence, _repair_exclusivity, has_clash, segment_base
 from .orders import _f_order, _p_order, list_chains, statement_weights
 from .state import Model, State, _band_add_obs, _band_matvec, _interp, _logdet, _quad_band
 
+def _seg_bounds(ev: Evidence):
+    lo = np.full(ev.n_seg, np.inf)
+    hi = np.full(ev.n_seg, -np.inf)
+    np.minimum.at(lo, ev.seg, ev.t)
+    np.maximum.at(hi, ev.seg, ev.t)
+    return lo, hi
+
+
 def permutation_moves(ev: Evidence, lab):
     """Label permutations to try over a stretch of the race. Where tracker links are broken with both ends labelled,
     the labels before and after a cut time T define a permutation sigma (label before -> label after). Each move
@@ -45,10 +53,7 @@ def permutation_moves(ev: Evidence, lab):
     sigma^-1 to those in (T, B'] for a later one (B, B' where >= 3 labelled segments start together, or the race's
     ends): the same reassignment carried across a whole stretch at once.
     Horses sigma maps onto but does not map from lose their segments in the stretch. -> list of labellings."""
-    lo = np.full(ev.n_seg, np.inf)
-    hi = np.full(ev.n_seg, -np.inf)
-    np.minimum.at(lo, ev.seg, ev.t)
-    np.maximum.at(hi, ev.seg, ev.t)
+    lo, hi = _seg_bounds(ev)
     groups = {}
     for a, b, _w in ev.links:
         a, b = int(a), int(b)
@@ -58,8 +63,6 @@ def permutation_moves(ev: Evidence, lab):
     cuts = st_t[cnt >= 3]  # stretch ends: times where >= 3 labelled segments start together (camera cuts)
     # at such a cut the tracker's continuity is often lost: pair the segments ending just before it with those
     # starting just after it by along-track rank (a render camera cut moves every box alike)
-    s_lo = np.zeros(ev.n_seg)
-    s_hi = np.zeros(ev.n_seg)
     first = np.full(ev.n_seg, -1)
     last = np.full(ev.n_seg, -1)
     o = np.argsort(ev.t, kind="stable")
@@ -115,10 +118,7 @@ def insertion_moves(model: Model, st: State, lab):
     stretch and every horse from there to its old rank moves one avatar back (a horse the list omitted sits ahead of
     where the list's order put it). Stretches of >= INSERT_MIN_T s. -> list of (description, labelling)."""
     ev, tg = model.ev, model.tg
-    lo = np.full(ev.n_seg, np.inf)
-    hi = np.full(ev.n_seg, -np.inf)
-    np.minimum.at(lo, ev.seg, ev.t)
-    np.maximum.at(hi, ev.seg, ev.t)
+    lo, hi = _seg_bounds(ev)
     st_t, cnt = np.unique(np.round(lo[lab >= 0] * 5) / 5, return_counts=True)
     cuts = np.r_[tg[0], st_t[cnt >= 3], tg[-1] + 1.0]
     lab_det = lab[ev.seg]
@@ -243,10 +243,6 @@ class Refit:
         if not hasattr(self, "_vk"):
             self._vk = _interp(self.model.tg, V["t"])
         k, w = self._vk
-
-        def at(X):
-            return X[:, k] * (1 - w) + X[:, k + 1] * w
-
         from .. import nbk
 
         (x0, x1), (y0, y1) = V["x"], V["y"]
@@ -598,10 +594,7 @@ def pair_exchanges(ev: Evidence, lab, st: State):
     where the two paths are within EXCH_S along and EXCH_L across at each interior cut boundary. Every generated
     labelling is repaired for per-frame exclusivity. -> list of (description, labelling)."""
     tg = st.tg
-    lo = np.full(ev.n_seg, np.inf)
-    hi = np.full(ev.n_seg, -np.inf)
-    np.minimum.at(lo, ev.seg, ev.t)
-    np.maximum.at(hi, ev.seg, ev.t)
+    lo, hi = _seg_bounds(ev)
     st_t, cnt = np.unique(np.round(lo[lab >= 0] * 5) / 5, return_counts=True)
     # All >= 3-segment cuts plus up to 8 largest 2-segment cuts so 2-horse crossings are covered cleanly
     c3 = st_t[cnt >= 3]
@@ -640,14 +633,6 @@ def pair_exchanges(ev: Evidence, lab, st: State):
                     out.append((f"exchange #{ev.horses[a]}/#{ev.horses[b]} over {max(x0, tg[0]):.1f}-"
                                 f"{min(x1, tg[-1]):.1f} s", new))
     return out
-
-
-def _seg_bounds(ev: Evidence):
-    lo = np.full(ev.n_seg, np.inf)
-    hi = np.full(ev.n_seg, -np.inf)
-    np.minimum.at(lo, ev.seg, ev.t)
-    np.maximum.at(hi, ev.seg, ev.t)
-    return lo, hi
 
 
 def _seg_first_s(ev: Evidence):
@@ -814,10 +799,7 @@ def swap_moves(model: Model, st: State, lab):
     labelled segments start together) or the race's ends, and from there to the race's end or from its start.
     -> list of (description, labelling)."""
     ev, tg = model.ev, model.tg
-    lo = np.full(ev.n_seg, np.inf)
-    hi = np.full(ev.n_seg, -np.inf)
-    np.minimum.at(lo, ev.seg, ev.t)
-    np.maximum.at(hi, ev.seg, ev.t)
+    lo, hi = _seg_bounds(ev)
     st_t, cnt = np.unique(np.round(lo[lab >= 0] * 5) / 5, return_counts=True)
     cuts = np.r_[tg[0], st_t[cnt >= 3], tg[-1] + 1.0]
     out = []

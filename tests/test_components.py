@@ -18,10 +18,10 @@ def test_features_job_masks_the_detector_pool_boxes(monkeypatch):
     monkeypatch.setattr(pipeline, "_CACHE", Cache())
     monkeypatch.setattr(pipeline, "_STYLE", "silk")
     lrow = video_mod.legend_top(Cache().panel(0))
-    i, lt, f, shape, rs, hist = pipeline._feat_job((0, 500, raw, lrow))
+    i, lt, f, shape, rs = pipeline._feat_job((0, 500, raw, lrow))
     assert lt == lrow
     assert i == 7 and shape == (535, 945)
-    assert np.array_equal(rs, detect.AvatarDetector.drop_legend(raw, lt)) and len(hist) == len(rs)
+    assert np.array_equal(rs, detect.AvatarDetector.drop_legend(raw, lt))
     assert len(f.pts) == len(f.des)
 
 
