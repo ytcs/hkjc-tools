@@ -75,3 +75,15 @@ def test_onset_ignores_weak_noise_dip_so_teal_band_finds_real_opening(monkeypatc
     monkeypatch.setattr(start, "door_grid", lambda path, nmax: np.stack([weak, real]))
     r = start.lag("x.mp4", 46.25, "HV")
     assert r["status"] == "synced" and r["lag_frames"] == 0.0 and 43.5 <= r["onset"] <= 46.0
+
+
+def test_onset_prefers_largest_absolute_drop_over_sparse_high_relative_drop():
+    # Strip 3 is the real stall doors (0.38 -> 0.12, drop=0.26, rel=0.68) opening at frame 40;
+    # Strip 5 is a sparse foreground strip (0.10 -> 0.02, drop=0.08, rel=0.80) dropping later at frame 55.
+    G = np.full((120, start.NR, start.NC), 0.02)
+    G[:, 3, :] = 0.38
+    G[40:, 3, :] = 0.12
+    G[:, 5, :] = 0.10
+    G[55:, 5, :] = 0.02
+    f = start.onset(G, 0, 110)
+    assert f is not None and 38.5 <= f <= 41.5

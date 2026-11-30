@@ -57,20 +57,20 @@ def onset(G, lo, hi, *, w=8, rel_min=0.35, abs_min=0.05, persist=0.7, plen=40, s
         d = D[:, s]
         for i in range(max(w, lo), min(len(d) - w - 2, hi)):
             pre, post = np.median(d[i - w : i]), np.median(d[i + 2 : i + 2 + w])
-            if pre <= 0 or pre - post < abs_min:
+            drop = pre - post
+            if pre <= 0 or drop < abs_min or drop / pre < rel_min:
                 continue
-            if pre - np.median(d[i + 2 : i + 2 + plen]) < persist * (pre - post):
+            if pre - np.median(d[i + 2 : i + 2 + plen]) < persist * drop:
                 continue
             pb = np.median(G[i - w : i, s, :], axis=0)
             qb = np.median(G[i + 2 : i + 2 + w, s, :], axis=0)
             door = pb > 0.05
             if door.sum() < 2 or ((pb - qb)[door] / pb[door] >= 0.15).mean() < share:
                 continue
-            rel = (pre - post) / pre
-            if rel > best[0]:
-                best = (rel, i, s)
-    rel, bi, s = best
-    if bi is None or rel < rel_min:
+            if drop > best[0]:
+                best = (drop, i, s)
+    drop, bi, s = best
+    if bi is None:
         return None
     d = D[:, s]
     pre, post = np.median(d[bi - w : bi]), np.median(d[bi + 2 : bi + 2 + w])

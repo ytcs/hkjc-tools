@@ -131,6 +131,9 @@ def test_film_anchor_offset_recovers_constant():
     delta, per = film.anchor_offset(t, d_render, film_t)
     assert abs(delta - 6.0) < 0.05 and len(per) == 4
     assert film.anchor_offset(t, d_render, {400: 12.5, 300: 18.75})[0] is None
+    # A 1-post (32 m) marker-index slip exceeds FILM_MAX_DELTA -> rejected (None)
+    slip_t = {m: (600.0 - m - 32.0) / 16.0 for m in (400, 300, 200, 100)}
+    assert film.anchor_offset(t, d_render, slip_t)[0] is None
 
 
 def test_time_local_shift_recovers_per_frame_slip():

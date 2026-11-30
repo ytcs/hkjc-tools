@@ -301,6 +301,7 @@ def _speed_consistent(got, vmin=12.0, vmax=22.0):
 
 
 FILM_MIN = 3  # crossings needed to anchor the metric on the film (else: the render-paint pin)
+FILM_MAX_DELTA = 18.0  # m: larger offsets indicate a marker-index slip (50 m post); reject and fall back to paint pin
 
 
 def anchor_offset(t, d_lead, film_t, *, win=1.0):
@@ -309,9 +310,9 @@ def anchor_offset(t, d_lead, film_t, *, win=1.0):
     ``t``/``d_lead``: the render leader's distance-to-go per frame (any metric that is right up to a
     constant, e.g. the odometer ticks with no convention offset); ``film_t`` = {marker_m: race-clock
     s}. Per marker: delta_k = v_k * (t_render(marker) - t_film), v_k = the leader's local speed over
-    +-``win`` s. -> (median delta in m, per-marker deltas) or (None, []) with < FILM_MIN crossings.
-    d_true = d - delta. With the ticks unpinned, recon - film is one flat offset per race through
-    the straight and the line, so a single constant suffices. Used by RaceRun.observe."""
+    +-``win`` s. -> (median delta in m, per-marker deltas) or (None, out) with < FILM_MIN crossings
+    or |delta| > FILM_MAX_DELTA. d_true = d - delta. With the ticks unpinned, recon - film is one
+    flat offset per race through the straight and the line, so a single constant suffices. Used by RaceRun.observe."""
     t, d_lead = np.asarray(t, float), np.minimum.accumulate(np.asarray(d_lead, float))
     out = []
     for mk, tf in film_t.items():
@@ -328,4 +329,7 @@ def anchor_offset(t, d_lead, film_t, *, win=1.0):
             out.append(v * (tc - tf))
     if len(out) < FILM_MIN:
         return None, out
-    return float(np.median(out)), out
+    delta = float(np.median(out))
+    if abs(delta) > FILM_MAX_DELTA:
+        return None, out
+    return delta, out
