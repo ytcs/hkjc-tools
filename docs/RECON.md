@@ -36,12 +36,14 @@ no feed acting as a master that the others correct.
 Computer vision is validated on raw frames, because aggregate numbers hide failures. Gates are fixed and never loosened after seeing
 results; failures are reported as failures.
 
+**Boundary with downstream modelling:** `hkjc.recon` produces paths and calibrated measurement uncertainty only (`paths.parquet`, `contract.json`, `det_margins_final.npz`). Downstream trip featurization (clearance, lane categories, cover, enclosure/box-in episodes, model-specific filters) belongs in separate modelling modules.
+
 ## 2. Information and where it enters
 
 | Source | Content | Enters |
 |---|---|---|
 | aerial feed | split screen: live race film (left, with the race clock) and the AVV 3D render (right) with a HUD odometer and a top-8 running-order legend | every in-race position (render), world frame, HUD clock/odometer/legend, painted-marker crossings in the film, gate opening in the start film |
-| full feed | TV broadcast; after the race it replays a fixed finish-line camera | finish order and spatial gaps from saddlecloth OCR (`finish`, every fuse) |
+| full feed | TV broadcast (2 Hz top-8 running-order bar + post-race fixed finish-line camera) | running-order bar (`tvfeed.npz`: pre-render start, disc races, corrupt-legend replacement in `fuse_video`/`fuse_final`); finish order and spatial gaps from saddlecloth OCR (`finish`, every fuse) |
 | patrol feed | head-on camera | not used |
 | drone feed | one shot gate to finish | not used |
 | pre-race facts | distance, course and rail width, runners, official silk images | every stage (course shape, lateral bounds, silk evidence, runner numbers) |
@@ -61,7 +63,8 @@ one) and `official_nonfinish()` (the placing code of each runner without a finis
 HKJC prints each horse's two 200 m halves of the race's last two 400 m sections; `official_subsplits()` returns
 their points (`[600.0, 200.0]` m to go) and the cumulative time at each (section-start time plus the first half),
 separate from `official_boundaries()`, whose indices the mask keys on. A sectional cache without sub-split columns
-gives no points. No stage reads them.
+gives no points. `fuse_final` consumes visible sub-splits as soft interior observations (`OFFICIAL_INTERIOR_SD`) and
+uses the 200 m sub-split in C1 bend-exit re-timing (`calibration.official_retime`).
 
 The runners are every horse that started; withdrawn horses (WV, WV-A, WX, WX-A, WXNR, WR) are not runners. A horse
 that started and did not finish (FE, UR, PU, DNF, TNP) is a runner with no finish time and no placing; its
@@ -77,8 +80,7 @@ Outcome part (read by `fuse_final`):
   evaluation tool that puts withheld points farther from every visible boundary. A single index stays an int, so
   its spec (and every existing run dir's `mask.txt`) is `boundary=J`.
 - `Mask(subsplit=k)` (spec `subsplit=K`) withholds the cumulative official time at sub-split point k (an index into
-  `official_subsplits()`' points, race order) for every runner; exclusive of `boundary` and `outcome`. No stage
-  reads sub-splits, so it changes no output: an evaluation tool for when one does.
+  `official_subsplits()`' points, race order) for every runner; exclusive of `boundary` and `outcome`.
 - `Mask(outcome=True)` withholds all official outcome data (results, finish times, placings, sectionals,
   running positions); pre-race facts, the draw included, stay visible.
 
@@ -233,7 +235,7 @@ is another ridge and counts as unmeasured (`lat0_px` 0).
 `rails.movable_rail_check` moves the rail out when a supported ridge sits at the course-table gap toward the
 field and the innermost horses are still outside it (the extracted ridge was the fixed rail). Painted markers
 (FINISH/50…300 m) appear only near the end, so they are profiled on a mosaic of the final 9000 world px.
-`rails.fixed_rail_gap` measures the lateral-gate gap on a padded window (the ridge filter wraps at window edges).
+`rails.fixed_rail_gap` measures the lateral-gate gap on a padded window (for full context at band edges).
 
 ### start
 
@@ -244,7 +246,7 @@ are a band of dark pixels that drops when they swing open. Doors are dark green 
 saturation > 60, value < 110) and dark teal in shade; the teal band (hue 60–105) is tried only when the green band
 finds no opening, and excludes the turf (hue ≤ 55, admitted by the green band where shaded) and the blue banner
 and night sky (hue ≥ 105). On an 8 × 6 grid of the quarter-resolution frames it takes the row strip with the
-largest relative drop (≥ 25 %, ≥ 1 point) within 100 frames before the clock zero, provided the drop persists
+largest absolute drop (relative drop ≥ 35 %, absolute drop ≥ 5 percentage points) within 100 frames before the clock zero, provided the drop persists
 over 40 frames and is shared by ≥ 60 % of the strip's door-bearing columns (not a person crossing). The onset is
 the 25 % crossing of that step. The detector's convention lag (clock zero − onset where the clock is synced,
 `start.CONVENTION`) is 1.4 frames at Sha Tin and 2.55 at Happy Valley; a net lag of more than 4 frames re-anchors
@@ -271,9 +273,10 @@ clear only if the gap is not persistent over 11 frames.
 Tick events give scale and finish through a robust line plus a cubic B-spline (150 m knots) for map-scale
 drift; where ≥ 4 consecutive smoothed residuals exceed 10 m, knots densify to 25 m (the 1000 m straights, where
 the camera swings 180° and the pose steps in scale). Lateral keeps the base fit's px/m.
-The constant comes from the film (`film.anchor_offset`): with ≥ 3 crossings the ticks are unpinned and shifted
+The constant comes from the film (`film.anchor_offset`): with ≥ 3 crossings and `|delta| <= FILM_MAX_DELTA` (18 m,
+rejecting marker-index slips) the ticks are unpinned and shifted
 by the median offset that puts the render leader on the film's crossings (against the film the render's painted
-FINISH pin is a step in the last 50 m). With fewer crossings, a tick-seeded marker grid
+FINISH pin is a step in the last 50 m). Otherwise, a tick-seeded marker grid
 (`rails.fit_marker_grid_seeded`: paint scale ≈ tick scale / 1.035 within ±8 %, FINISH within ±60 m, ≥ 4
 markers including FINISH) pins d = 0 when its offset after resolving whole-marker shifts is < 6 m and the
 scales agree within 8 %; a pinned grid also sets the per-race tick convention (default 0).
@@ -352,7 +355,9 @@ before the output: labels stay soft inside the solve, and the argmax is taken on
 - render camera transitions (`core.camera_transitions`: the sequential pose step into the frame is missing or has a
   residual > `CAM_RESID` (1.5) px);
 - an occluder's edge: the box enters or leaves `EDGE_PX` of the list band (silk render) or the disclaimer band (1–2 frame boundary jitter is debounced);
-- handoff duplicates: 1–4 overlapping frames (`DUP_MAX_OVL`) at the end of one piece and start of another within `DUP_S` / `DUP_LAT` are split off the shorter piece as an unlinked segment so both pieces can share one horse without a per-frame clash.
+- handoff duplicates: up to `DUP_MAX_OVL` (30) overlapping frames at the end of one piece and start of another within `DUP_S` / `DUP_LAT` are split off the shorter piece as an unlinked segment so both pieces can share one horse without a per-frame clash.
+
+Before segmentation, `core.warp_in_mask` drops unphysical sprite fly-in prefixes (`v > WARP_V_MAX` or `< WARP_V_MIN` within `WARP_WIN` = 1.2 s of the render start).
 
 Tracker continuity across a cut is a link with a reward in the objective: `LINK_TRACK` (4) at gaps and encounters,
 `LINK_WEAK` (1) at jumps, camera transitions and occluder edges, `LINK_CROSS` (2) for an end-to-start continuation
@@ -366,12 +371,14 @@ rows) is a label-independent cost of a labelled chunk. The hard
 appearance and number splits of `observe` still cut tracklets; in the core they are only extra cuts with no link.
 
 **Per-box P(horse).** `core.p_horse` gives `P_GHOST` (0.01) to a short-lived box (tracklet < 50 detections) in an
-overlay zone: the list's icon band or the dark corner beside it (confidence < 0.75, silk render), the disclaimer band
-at glyph size, or the left edge far outside its frame's field; to the shorter/lower-confidence box of a same-frame
-duplicate pair within (0.8 m along, 0.25 render units across) when its tracklet has < 50 detections; and to any box
-wholly inside the list band (a list icon: a horse there is hidden, not boxed). Any other box overlapping an occluder
-band gets `P_EDGE` (0.5); every other box gets `P_HORSE0` (0.97). A labelled detection costs −2 log(P/`P_HORSE0`). An
-unlabelled one costs `CLUTTER` − 2 log((1 − P)/(1 − `P_HORSE0`)). Rank counts weight each detection by P.
+overlay zone (list icon band, dark corner with confidence < 0.75, disclaimer glyph size, left-edge outlier), to the
+shorter/lower-confidence box of a same-frame duplicate pair within (0.8 m along, 0.25 render units across) when its
+tracklet has < 50 detections, and to any box wholly inside the list band. Same-frame duplicate boxes between two long
+tracklets (IoU or spatial overlap) get `P_DUP` (0.15), which propagates to short segments (`<= DUP_SEG_MAX`) where
+`>= DUP_SEG_FRAC` of detections are duplicates; isolated low-confidence boxes (`< DUP_BOX_CONF`) get `P_LOW_CONF`
+(0.70); occluder-edge boxes get `P_EDGE` (0.5); all others get `P_HORSE0` (0.97). A labelled detection costs
+−2 log(P/`P_HORSE0`), an unlabelled one costs `CLUTTER` − 2 log((1 − P)/(1 − `P_HORSE0`)). Rank counts weight each
+detection by P.
 
 **Detection term.** Per render frame, a local affine map from (s, lat) to panel px is fitted to the frame's horse
 boxes (`core.view_maps`: ≥ 4 boxes with P ≥ 0.5, else the nearest frame's map). A runner's P(in view) is the
@@ -388,8 +395,8 @@ This keeps a path from floating unobserved through a part of the panel where the
 
 **State.** Every runner has s and lat at every node of the 0.1 s grid, seen or not. Along-track positions form one
 joint banded Gaussian over all runners, ordered node-major with lower bandwidth 2H. Its terms are:
-- the physics prior of `fusion.Prior` (6 / 1.2 m/s²);
-- a proper start prior: s at the first node, sd 1 m at the gate, else 100 m; speed sd 8 m/s;
+- a 3-regime acceleration prior: `A_SD_START` (6.0 m/s²) for `t < T_LAUNCH` (3 s), `A_SD_SETTLE` (2.5 m/s²) for `3–6 s`, `A_SD_S` (0.85 m/s²) thereafter;
+- a proper start prior: s at the first node (sd 1 m at the gate, else 100 m); standing-start velocity prior `v0 = 0`, `V0_START_SD = 0.5 m/s` at the gate (else `V0 = 16 m/s`, `V0_SD = 8 m/s`);
 - the chunk observations;
 - the extra observations: finish camera, draw, official times;
 - the list's pairwise order factors.
@@ -402,7 +409,11 @@ its own sd. The assignment step sees that sd.
 
 **Order evidence.** `core.statements` turns each list row into pairwise facts "a ahead of b" at the row's render
 time − `LAG` (0.3 s): adjacent read slots, and the last listed horse ahead of every unlisted runner on fully read
-rows. Each fact has probability (1 − ε)Φ(Δ/`SIG_AB`) + ε/2, with ε = `EPS_LIST` (0.02) for misreads and `SIG_AB`
+rows. When the full TV replay is available, `tvfeed.extract_tv_bar` extracts the 2 Hz broadcast running-order graphic
+(`tvfeed.npz`) and `tvfeed.merge_legend_with_tv` merges it with the render legend: all TV rows on disc races (which
+lack a render legend), pre-render TV rows (`tau < render_start - 0.5 s`) on agreeing silk races, or full replacement
+of the render legend when overlap pairwise agreement falls below `CORRUPT_AGREE_THR` (0.90; masked via `Mask.legend`).
+Each fact has probability (1 − ε)Φ(Δ/`SIG_AB`) + ε/2, with ε = `EPS_LIST` (0.02) for misreads and `SIG_AB`
 (1 m) the order noise of a pair abreast. In the fault chains a fact's likelihood is taken relative to a clearly kept
 order. Two persistent fault chains act on top (`core.list_chains`, forward-backward):
 - a list-level frozen state, in which the row says nothing (each adjacent fact a coin flip). Only a row identical to
@@ -567,7 +578,7 @@ video labels and the starts. The official interior times re-identify horses in t
 2. runs the core with the draw, the official times and the stopped horses' exclusions;
 3. re-evaluates the state once on the metric-line shape (HV), labels fixed;
 4. ends stopped horses at their last labelled detection;
-5. re-times onto the official finish (`_official_retime`).
+5. locally C1-warps the last section onto the official finish and (beyond `SUB_DEAD_ZONE = 0.04 s`) the 200 m sub-split (`calibration.official_retime`).
 
 ### Lateral in metres
 

@@ -1,10 +1,7 @@
 # HKJC Data — the complete data surface
 
-A comprehensive survey of **every HKJC data source we know of** — what it exposes, how
-to fetch it, what's already wired, and (the point of this doc) the **deeply-buried,
-high-value data we do not yet mine**. The thesis behind the whole project: an edge must
-come from information the efficient win market underweights, so knowing the full data
-surface *is* the search space.
+Reference survey of HKJC public data sources — what each exposes, how to fetch and parse it,
+and what is wired in `hkjc.data`.
 
 > Two API surfaces. **(A) Live odds + cards: GraphQL** at `info.cld.hkjc.com/graphql`
 > only. **(B) Everything else: server-side-rendered HTML** at `racing.hkjc.com` —
@@ -48,7 +45,7 @@ you asked for — the server can hand back a different meeting.
 FF, QTT, DBL, TBL, DT, TT, SixUP`, plus `JKC` (jockey challenge), `TNC` (trainer
 challenge). The odds recipe (§1.3) covers `WIN, PLA, QIN, QPL`; the rest are unextracted ⬜.
 
-**Rich fields exposed but NOT yet extracted** (a roadmap):
+**Additional fields exposed in the response:**
 - `winOdds`, `finalPosition`, `deadHeat` — live result as it lands.
 - `jockey`, `trainer`, `gearInfo`, `last6run`, `currentRating`, `internationalRating`,
   `allowance`, **`trainerPreference`** (the trainer's own ranking of their runners — intent),
@@ -62,7 +59,7 @@ challenge). The odds recipe (§1.3) covers `WIN, PLA, QIN, QPL`; the rest are un
 - `jpEsts` / jackpots and `estimatedDividend` per pool 📜 (join recipe in §1.3).
 - `totalInvestment`, per-pool `investment` — **pool sizes → liquidity signal** 📜.
 
-### 1.1 `weather` operation — wind + soil moisture (NEW, the ENVIRONMENT feed) ⬜
+### 1.1 `weather` operation — wind + soil moisture ⬜
 Same endpoint, `operationName: Weather`, `variables: null`, `Origin: https://racing.hkjc.com`.
 The server **whitelists by exact query body** (any field-set change → `WHITELIST_ERROR`).
 Returns **both ST & HV**, `max-age=15`. Per racecourse:
@@ -630,7 +627,7 @@ burned-in odds/commentary are extra signals.
 - **Missing values:** HTML pages show `""`, `-`, `--`; GraphQL numbers can be unparseable. Map
   all of them to null.
 
-## 6. Gotchas (learned the hard way)
+## 6. Gotchas
 
 - **Non-race dates** return a styled "No information." page with **zero `<table>`
   elements** — check for actual tables, *not* for the strings `race_tab`/`performance`
@@ -642,29 +639,8 @@ burned-in odds/commentary are extra signals.
 - Empty-string `date`/`venue` to live endpoints is a **feature** (server picks the
   current meeting), not a bug — but verify what came back.
 
----
-
-## 7. Mining priority (highest unrealised value first)
-
-1. **`weather` GraphQL op** (§1.1) — per-section **wind vectors** + **soil-moisture** firmness.
-   Same endpoint as §1, plain-HTTP.
-   Highest leverage, lowest integration cost.
-2. **`racecard`** — the 27-field pre-race card (ratings + **rating moves** + gear +
-   **body-weight deltas** + days-since-run + pedigree). Biggest single fetch.
-3. **`trainerPreference` + `trumpCard`** (GraphQL, already in our query body) — zero extra fetch;
-   extract two runner fields = stable-intent ranking + confidence flag.
-4. **`formline`** — the pre-assembled opponent-linkage / collateral-form graph → the competition
-   axis (§2.6). This is the raw data for a
-   game-theoretic treatment of form.
-5. **`exceptionalfactors` + `veterinaryrecord` + `localtrackwork` + `btresult`** —
-   gear/first-time/vet/work-load/barrier-trial **condition, health & intent** angles.
-6. **`corunning`** — running comments → **trip/trouble NLP** (the stochasticity/racing-luck cell).
-7. **`draw` stats** — realised W%/P%/F% by course-distance, to validate the draw geometry.
-8. **Full exotic dividends + `investment`/`jpEsts`** — pool sizes & carryover.
-9. **Sectionals → energetics**; CV trajectory only for place/exotics, and only if it ever pays.
-
-### New routes found (beyond the above) — mostly Next.js (browser or backing GraphQL needed)
-`…/local/info/windtracker` (UI for the `weather` op) · `…/local/page/conghua-movement-records`
+### Additional Next.js routes (browser or backing GraphQL)
+`…/local/info/windtracker` (`weather` op UI) · `…/local/page/conghua-movement-records`
 (training-base moves) · `…/local/page/jtcombo-debutants-statistics` (jockey/trainer-combo + debutant
 strike rates) · `…/local/page/last-run-reminder` (layoff/first-up) · `…/local/page/racing-course-time`
-(course standard/record times — distance/surface benchmarks) · `…/local/info/changes` (scratchings).
+(course standard/record times) · `…/local/info/changes` (scratchings).

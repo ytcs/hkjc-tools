@@ -3,7 +3,7 @@
 The **reference data** of Hong Kong racing: the physical tracks, the handicap/
 competition system, and the pari-mutuel pools with their economics. This is the
 authoritative, slow-changing layer. The track geometry is encoded in `hkjc.data.tracks`
-(`TrackGeometry`, `track_for`; both are also exported from `hkjc.data`) and the incident codes in `hkjc.data.historical.incidents`; import those
+(`TrackGeometry`, `track_for`; both are also exported from `hkjc.data`) and non-finisher/withdrawal codes in `hkjc.data.historical` (`STARTED_UNPLACED`, `NOT_RUNNER`); import those
 rather than hard-coding them. The competition and betting rules are documented here only.
 
 > Venue codes used everywhere: **`ST` = Sha Tin**, **`HV` = Happy Valley** — the only
@@ -29,7 +29,7 @@ geometry is *not* fixed per venue. The `Course` field (`A`, `A+2`, `B`, `B+2`, `
 
 `hkjc.data.tracks` holds a `TrackGeometry` per *venue × surface × configuration* with a resolver `track_for(venue, distance, surface)`. Widths and home
 straights are official. The turf bend segments are measured from the rendered rail's
-curvature (> 1 mrad/m, 201 races; method in the `hkjc.data.tracks` docstring), with
+curvature (> 1 mrad/m; method in the `hkjc.data.tracks` docstring), with
 distances on the odometer's line about 4 m outside the rail. The encoded geometries:
 
 - **Happy Valley** — turf, right-handed, ~1,480 m lap on the odometer's line (measured;
@@ -177,8 +177,8 @@ Trio/Six Up. The merged Quartet & First 4 pool also deducts 0.5% as a Jackpot Re
 | **Six Up** | `SixUP` (GraphQL) / `SIX UP` label on result pages | 1st or 2nd in each of 6 nominated races | **Yes** (+ Six Win Bonus) |
 
 Multi-race pools are **products of single-race distributions** (races are independent
-draws), so a Triple Trio probability is the product of three Trio probabilities — each
-already estimable by the `RaceSimulator`. The combinatorics explode, so these are a
+draws), so a Triple Trio probability is the product of three single-race Trio probabilities.
+The combinatorics explode, so these are a
 *search/optimisation over tickets* (Flexi covers), not a modelling problem.
 **All-Up / Cross-Pool All-Up** is a compounding wrapper (reinvest each leg's winnings),
 not a pool of its own.
@@ -232,13 +232,3 @@ Six Up:      Operator Reserve Deduction  2%   of pool (from the Club's revenue)
   `estimatedDividend`, joined on (pool, leg races) (HKJC_DATA §1.3); they are null until pools open.
   Result pages show a jackpot dividend only when the pool was won and never the carried-in amount,
   so C must be captured live during the betting window.
-
-## 8. Open verification tasks (rules are priors — HKJC tunes them per season)
-
-- [ ] Confirm the Composite Win takeout (not on the local-pools page) from the live rule PDFs
-      (`hkjc.com/.../template_betting_rule_files/pdf/`).
-- [ ] Confirm exact **Place field-size thresholds** and small-field suspension rules.
-- [ ] Pin down **Triple Trio consolation** and **Six Win Bonus** split formulas.
-- [ ] Confirm **refund/scratching** treatment per pool (WIN/PLA refund vs exotic
-      re-banding) and **dead-heat** division per pool.
-- [ ] Prefer scraping the live `estimatedDividend` / `jpEsts` fields over hard-coding.

@@ -76,10 +76,11 @@ src/hkjc/recon/   race info + videos -> paths
     worldmap.py   mosaic of registered frames (the static world map)
     rails.py      racing rail on the map, track frame (s, lat), marker grid, odometer calibration
     start.py      gate opening in the start film: re-anchors the race clock when the overlay lags
-    detect.py     self-supervised YOLO avatar detector + silk histograms
+    detect.py     self-supervised YOLO avatar detector + silk colour features
     circles.py    numbered-circle render front end (2026/27 replays: numbered discs, no avatars)
     film.py       race-film marker crossings (the distance metric's constant offset)
     ocr.py        recognition-only OCR of the burnt-in clock / odometer / legend
+    tvfeed.py     TV broadcast 2 Hz running-order bar extraction and render-legend cross-check
     bfmatch.py    opt-in brute-force ORB matching (CUDA/CPU), index-identical to OpenCV
     ortsession.py ONNX Runtime sessions without spin-waiting (identical outputs, less idle CPU)
     tracking.py   world-frame multi-horse tracking + stitching (initialisation only)
@@ -95,7 +96,6 @@ src/hkjc/recon/   race info + videos -> paths
     validate.py   fixed gates on the video-only paths vs the full official record
     audit.py      label-free consistency invariants of a reconstruction (audit.json)
 docs/RECON.md     architecture: stages, artifacts, mask and held-out evaluation, gates, environment, known limitations
-docs/GOVERNANCE.md release governance protocol and passing bar for downstream modelling R&D
 docs/HKJC_*.md    HKJC data sources and track specifications
 models/           detector and render-appearance weights (git-ignored)
 ```
