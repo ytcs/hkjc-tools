@@ -500,9 +500,10 @@ def iter_unique_render(
 
 # ----------------------------------------------------------------------------- frame cache
 class FrameCache:
-    """Unique render panels decoded once (JPEG q92 in frames.bin + offsets in frames_idx.npz) so later
-    stages never re-decode the 1080p MP4. Also stores the left-panel race-clock crop per frame
-    (frames_clock.npy)."""
+    """Unique render panels decoded once so later stages never re-decode the 1080p MP4: JPEG q92 in frames.bin
+    (offsets in frames_idx.npz; what detection and the HUD read) and the same panels lossless in frames_raw.u8
+    (uint8 BGR, cache order, shape (n, y1 - y0, x1 - x0, 3); the decoder's exact pixels, for the silk and appearance
+    crops). Also stores the left-panel race-clock crop per frame (frames_clock.npy)."""
 
     def __init__(self, root):
 
@@ -511,6 +512,9 @@ class FrameCache:
         self.idx, self.off, self.box = z["idx"], z["off"], tuple(z["box"])
         self.clock = np.load(self.root / "frames_clock.npy", mmap_mode="r")
         self._bin = np.memmap(self.root / "frames.bin", dtype=np.uint8, mode="r")
+        x0, x1, y0, y1 = (int(b) for b in self.box)
+        self._raw = np.memmap(self.root / "frames_raw.u8", dtype=np.uint8, mode="r",
+                              shape=(len(self.idx), y1 - y0, x1 - x0, 3))
 
     def __len__(self):
         return len(self.idx)
@@ -519,6 +523,16 @@ class FrameCache:
         import cv2
 
         return cv2.imdecode(np.asarray(self._bin[self.off[k] : self.off[k + 1]]), cv2.IMREAD_COLOR)
+
+    def raw(self, k):
+        """The lossless panel at cache position ``k`` (read-only view)."""
+        return self._raw[k]
+
+    def position(self, frame_idx):
+        """Cache position of video frame ``frame_idx`` (it must be cached)."""
+        k = int(np.searchsorted(self.idx, frame_idx))
+        assert k < len(self.idx) and self.idx[k] == frame_idx, f"frame {frame_idx} is not cached"
+        return k
 
     def __iter__(self):
         return self.items(range(len(self.idx)))
@@ -533,22 +547,40 @@ class FrameCache:
         import cv2
 
         root = Path(root)
-        idx, bufs, clocks, box = [], [], [], None
-        for i, p, full in iter_unique_render(
-            path, keep_full=True, style=style, layout_box=layout_box
-        ):
-            box = box or frame_box(full, layout_box)
-            ok, buf = cv2.imencode(".jpg", p, [cv2.IMWRITE_JPEG_QUALITY, quality])
-            idx.append(i)
-            bufs.append(buf.tobytes())
-            y0, y1, x0, x1 = clock_box
-            clocks.append(full[y0:y1, x0:x1].copy())
+        idx, bufs, clocks, box, shape = [], [], [], None, None
+        stream = root / ".frames_raw.stream.u8"  # every yielded panel, raw, before the keep filters below
+        with open(stream, "wb") as fr:
+            for i, p, full in iter_unique_render(
+                path, keep_full=True, style=style, layout_box=layout_box
+            ):
+                box = box or frame_box(full, layout_box)
+                ok, buf = cv2.imencode(".jpg", p, [cv2.IMWRITE_JPEG_QUALITY, quality])
+                idx.append(i)
+                bufs.append(buf.tobytes())
+                shape = shape or p.shape
+                assert p.shape == shape, "render panels change shape within a race"
+                fr.write(np.ascontiguousarray(p).tobytes())
+                y0, y1, x0, x1 = clock_box
+                clocks.append(full[y0:y1, x0:x1].copy())
+        pos = list(range(len(idx)))  # stream position of each kept panel
         film = film_keep(idx)
         if not film.all():  # live film leaked through the render gate before the render
             keep = np.flatnonzero(film)
-            idx, bufs, clocks = [idx[k] for k in keep], [bufs[k] for k in keep], [clocks[k] for k in keep]
+            idx, bufs, clocks, pos = ([idx[k] for k in keep], [bufs[k] for k in keep], [clocks[k] for k in keep],
+                                      [pos[k] for k in keep])
         keep = np.flatnonzero(grid_keep(idx))
-        idx, bufs, clocks = [idx[k] for k in keep], [bufs[k] for k in keep], [clocks[k] for k in keep]
+        idx, bufs, clocks, pos = ([idx[k] for k in keep], [bufs[k] for k in keep], [clocks[k] for k in keep],
+                                  [pos[k] for k in keep])
+        if shape is not None:
+            src = np.memmap(stream, dtype=np.uint8, mode="r", shape=(stream.stat().st_size // int(np.prod(shape)),) + shape)
+            with atomic(root / "frames_raw.u8") as tmp, open(tmp, "wb") as fo:
+                for k in pos:
+                    fo.write(src[k].tobytes())
+            del src
+        else:
+            with atomic(root / "frames_raw.u8") as tmp:
+                open(tmp, "wb").close()
+        stream.unlink(missing_ok=True)
         off = [0]
         with atomic(root / "frames.bin") as tmp, open(tmp, "wb") as fb:
             for b in bufs:

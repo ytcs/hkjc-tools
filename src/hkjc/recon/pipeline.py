@@ -72,7 +72,7 @@ STAGES = (
     "validate",
 )
 OUTPUTS = {
-    "frames": ["frames.bin", "frames_idx.npz", "frames_clock.npy"],
+    "frames": ["frames.bin", "frames_idx.npz", "frames_clock.npy", "frames_raw.u8"],
     "features": ["feats.npz", "yolo.npz"],  # + the avatar detections (read by detect)
     "pose": ["pose.npz"],
     "detect": ["dets.npz"],
@@ -628,31 +628,21 @@ class RaceRun:
             )
 
     def silk(self):
-        """Silk signature of every detection (``detect.silk_feature``, from the aerial video's render
-        panel) + the OFFICIAL silk prototype of every runner (``detect.silk_prototype``; pre-race
+        """Silk signature of every detection (``detect.silk_feature``, from the render panel's lossless cache,
+        ``FrameCache.raw``) + the OFFICIAL silk prototype of every runner (``detect.silk_prototype``; pre-race
         input). Read by identify's silk evidence and observe's appearance split (``tracking.split_by_appearance``)."""
-        import av
-
         from ..data.silks import silk_path
 
         rows = np.load(self.p("dets.npz"))["rows"]
-        x0, x1, y0, y1 = [int(b) for b in np.load(self.p("frames_idx.npz"))["box"]]
+        cache = self.cache()
         feat = np.zeros((len(rows), 2 * _detect.SILK_NH + 2), np.float32)
         order = np.argsort(rows[:, 0], kind="stable")
         fr_sorted = rows[order, 0].astype(int)
-        want = set(fr_sorted.tolist())
-        last = max(want) if want else -1
-        with av.open(str(self.video())) as c:
-            c.streams.video[0].thread_type = "AUTO"
-            for i, fr in video.decode_from(c, min(want) if want else 0):
-                if i > last:
-                    break
-                if i not in want:
-                    continue
-                panel = fr.to_ndarray(format="bgr24")[y0:y1, x0:x1]
-                a, b = np.searchsorted(fr_sorted, [i, i + 1])
-                for j in order[a:b]:
-                    feat[j] = _detect.silk_feature(panel, rows[j, 1:5])
+        for i in np.unique(fr_sorted):
+            panel = cache.raw(cache.position(i))
+            a, b = np.searchsorted(fr_sorted, [i, i + 1])
+            for j in order[a:b]:
+                feat[j] = _detect.silk_feature(panel, rows[j, 1:5])
         nos, proto = [], []
         for r in self.info.runners:
             pth = silk_path(r.horse_id)
@@ -1110,7 +1100,7 @@ class RaceRun:
 
         runners = [(int(r.no), r.horse_id, silk_path(r.horse_id)) for r in self.info.runners]
         with self.out("appearance.npz") as fp:
-            msg = appearance.produce(fp, self.p("dets.npz"), self.p("silk.npz"), self.video(), runners, _nproc())
+            msg = appearance.produce(fp, self.p("dets.npz"), self.p("silk.npz"), self.cache(), runners, _nproc())
         self.log(msg)
 
     def identify(self):

@@ -6,8 +6,8 @@ Producer (``produce`` -> ``appearance.npz``, rows = dets.npz rows). Weights unde
 towers (``head.pt``), their input standardisation (``norm.npz``), the render temperature (``temperature.json``) and a
 frozen ImageNet ResNet-18 (``resnet18.pth``). Per detection:
 - crop: a square of side 1.5 x max(w, h) centred on the box, from the render panel zero-padded 64 px, resized to
-  48 x 48 (INTER_AREA, BGR); frames are decoded with ``video.decode_from`` and only frames with a detection become
-  pixels.
+  48 x 48 (INTER_AREA, BGR); panels come from the frame cache's lossless store (``video.FrameCache.raw``: the
+  decoder's pixels of every unique render frame).
 - features: a soft palette histogram (16 fixed colours in Lab, sigma 15, over a 3 x 2 grid of the crop,
   sqrt-normalised; 96) and the ResNet-18's layer3 average-pooled to 2 x 2 plus layer4's global average (1536, float16)
   on the crop upsampled to 96 px (INTER_CUBIC). The ResNet runs through OpenVINO on the CPU at f32 in fixed batches of
@@ -345,42 +345,32 @@ def _towers():
     return sd, norm, T, md5
 
 
-def extract(video_path, rows, box, silk_feat, threads):
-    """48 px crops of every detection; decoded mask ``ok``; alignment-guard mismatch count."""
-    import av
+def extract(cache, rows, box, silk_feat):
+    """48 px crops of every detection from ``cache``'s lossless panels (``video.FrameCache.raw``); mask ``ok`` of the
+    detections whose frame is cached; alignment-guard mismatch count."""
     import cv2
 
-    from . import detect, video
+    from . import detect
 
-    x0, x1, y0, y1 = (int(b) for b in box)
     crops = np.zeros((len(rows), CROP, CROP, 3), np.uint8)
     ok = np.zeros(len(rows), bool)
     if not len(rows):
         return crops, ok, 0
+    assert tuple(int(b) for b in box) == tuple(int(b) for b in cache.box), "dets box is not the cache's panel box"
     fr = rows[:, 0].astype(int)
     order = np.argsort(fr, kind="stable")
     fs = fr[order]
-    want = set(fs.tolist())
-    last = max(want)
     bad = 0
-    with av.open(str(video_path)) as c:
-        st = c.streams.video[0]
-        st.thread_type = "AUTO"
-        st.thread_count = threads
-        for i, f in video.decode_from(c, min(want)):
-            if i > last:
-                break
-            if i not in want:
-                continue
-            panel = f.to_ndarray(format="bgr24")[y0:y1, x0:x1]
-            pad = cv2.copyMakeBorder(panel, PAD, PAD, PAD, PAD, cv2.BORDER_CONSTANT)
-            a, b = np.searchsorted(fs, [i, i + 1])
-            for j in order[a:b]:
-                cx, cy, w, h = rows[j, 1:5]
-                crops[j] = crop48(pad, cx, cy, w, h)
-                ok[j] = True
-                if not np.array_equal(detect.silk_feature(panel, rows[j, 1:5]).astype(np.float32), silk_feat[j]):
-                    bad += 1
+    for i in np.unique(fs):
+        panel = cache.raw(cache.position(i))
+        pad = cv2.copyMakeBorder(panel, PAD, PAD, PAD, PAD, cv2.BORDER_CONSTANT)
+        a, b = np.searchsorted(fs, [i, i + 1])
+        for j in order[a:b]:
+            cx, cy, w, h = rows[j, 1:5]
+            crops[j] = crop48(pad, cx, cy, w, h)
+            ok[j] = True
+            if not np.array_equal(detect.silk_feature(panel, rows[j, 1:5]).astype(np.float32), silk_feat[j]):
+                bad += 1
     return crops, ok, bad
 
 
@@ -399,22 +389,22 @@ def log_softmax_scores(logit, has, ok, T):
     return logp, full
 
 
-def produce(out, dets_path, silk_path, video_path, runners, threads=1) -> str:
+def produce(out, dets_path, silk_path, cache, runners, threads=1) -> str:
     """Write ``appearance.npz`` to ``out`` (path) for the detections in ``dets_path`` (their ``rows`` and panel
-    ``box``) of the aerial video ``video_path``; ``silk_path`` the run's silk.npz (alignment guard); ``runners``
-    [(saddlecloth no, horse id, official silk GIF path or None)] in race order; ``threads`` the decoder's and
-    OpenVINO's threads. -> a log line."""
+    ``box``), cropped from the run's frame cache ``cache`` (``video.FrameCache``); ``silk_path`` the run's silk.npz
+    (alignment guard); ``runners`` [(saddlecloth no, horse id, official silk GIF path or None)] in race order;
+    ``threads`` OpenVINO's threads. -> a log line."""
     import torch
 
     prev = torch.get_num_threads()
     torch.set_num_threads(1)  # the towers' and the silk ResNet's float results do not depend on the process's threads
     try:
-        return _produce(out, dets_path, silk_path, video_path, runners, threads)
+        return _produce(out, dets_path, silk_path, cache, runners, threads)
     finally:
         torch.set_num_threads(prev)
 
 
-def _produce(out, dets_path, silk_path, video_path, runners, threads):
+def _produce(out, dets_path, silk_path, cache, runners, threads):
     import cv2
     import torch
 
@@ -424,7 +414,7 @@ def _produce(out, dets_path, silk_path, video_path, runners, threads):
     assert len(silk_feat) == len(rows), "silk.npz rows are not dets.npz rows"
     sd, norm, T, md5 = _towers()
     head = _resnet()
-    crops, ok, bad = extract(video_path, rows, box, silk_feat, threads)
+    crops, ok, bad = extract(cache, rows, box, silk_feat)
     n = len(rows)
     feat = np.zeros((n, 1536), np.float16)
     pal = np.zeros((n, 96), np.float32)

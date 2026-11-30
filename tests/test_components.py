@@ -272,6 +272,17 @@ def _build(tmp_path, monkeypatch, idx):
     return stored
 
 
+def test_video_raw_panels_are_the_kept_panels_in_cache_order(tmp_path, monkeypatch):
+    """frames_raw.u8 holds exactly the decoder's panel of every cached frame, after the film/grid keep filters."""
+
+    film = list(range(172, 307))
+    render = [314] + _render_stream(315, 900, (3, 0))
+    stored = _build(tmp_path, monkeypatch, film + render)
+    raw = np.fromfile(tmp_path / "frames_raw.u8", np.uint8).reshape(len(stored), 8, 8, 3)
+    assert all((raw[k] == i % 256).all() for k, i in enumerate(stored.tolist()))
+    assert not list(tmp_path.glob(".*stream*"))
+
+
 def test_video_live_film_before_the_render_is_not_cached(tmp_path, monkeypatch):
     """Leading live start film passing the render gate is dropped before caching across varying film gaps."""
     st8_film = list(range(121, 204)) + [205, 206, 207, 208, 210, 211, 212, 213]
