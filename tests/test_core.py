@@ -593,3 +593,243 @@ def test_the_end_step_takes_a_whole_labelling_only_when_it_lowers_j_and_polishes
     st1 = look(right)
     lab2, st2 = core.end_step(m, right.copy(), st1, [right], look, log=lambda *_: None, wholes=[wrong], polish=polish)
     assert not polished and st2.J <= st1.J + 1e-9
+
+
+def test_p_order_second_derivative_matches_finite_difference():
+    h = 1e-5
+    for d in (-1.0, 0.0, 0.5, 1.5, 3.0):
+        _, _, _, h0 = core._p_order(np.array([d]), core.EPS_LIST)
+        _, _, gp, _ = core._p_order(np.array([d + h]), core.EPS_LIST)
+        _, _, gm, _ = core._p_order(np.array([d - h]), core.EPS_LIST)
+        h_num = max((gp[0] - gm[0]) / (2.0 * h), 0.0)
+        assert abs(h0[0] - h_num) < 1e-7
+
+
+def test_solve_s_places_unseen_horse_between_listed_neighbours():
+    t = np.arange(10.0, 40.0, 0.1)
+    rows, tt, ss, ll, who = [], [], [], [], []
+    for f, ti in enumerate(t):
+        for h, s0 in ((0, 18.0 * ti + 5.0), (1, 18.0 * ti - 5.0)):
+            rows.append([f, 800, 200 + 30 * (2 + h), 20, 20, 0.9])
+            tt.append(ti)
+            ss.append(s0)
+            ll.append(2.0 + h)
+            who.append(h)
+    rows, tt, ss, ll, who = map(np.array, (rows, tt, ss, ll, who))
+    n = len(t)
+    pose = dict(
+        idx=np.arange(n, dtype=int),
+        edges=np.array([[i, i + 1, 1.0] for i in range(n - 1)]),
+        kinds=np.array(["seq"] * (n - 1)),
+        resid=np.full(n - 1, 0.2),
+    )
+    ev = core.build_evidence(
+        np.array([1, 2, 3]),
+        dict(rows=rows, t=tt, s=ss, lat=ll),
+        [np.flatnonzero(who == 0), np.flatnonzero(who == 1)],
+        pose,
+        1000.0,
+        True,
+        panel_w=1600.0,
+    )
+    fr = np.unique(rows[:, 0])
+    leg = np.c_[fr, np.tile([1, 3, 2, 0, 0, 0, 0, 0], (len(fr), 1))]
+    Lr = core.list_rows(leg, lambda f: np.asarray(f, float) * 0.1 + 10.0, np.array([1, 2, 3]))
+    m = core.Model(ev, Lr, np.arange(10.0, 40.0, 0.1), 20.0)
+    lab = np.array([who[ev.seg == k][0] for k in range(ev.n_seg)])
+    st = core.evaluate(m, lab)
+    assert st.S[1, 200] < st.S[2, 200] < st.S[0, 200]
+    assert st.parts["J_list"] < 20.0
+
+
+def test_refit_sees_fault_chain_deactivation_on_swapped_pair():
+    t = np.arange(1.0, 20.0, 0.1)
+    rows, tt, ss, ll, who = [], [], [], [], []
+    for f, ti in enumerate(t):
+        for h, (s0, l0) in enumerate(((100.0 + 16 * ti, 2.0), (96.0 + 16 * ti, 3.5))):
+            rows.append([f, 800 - 8 * (s0 - 16 * ti - 90), 200 + 30 * l0, 20, 20, 0.9])
+            tt.append(ti)
+            ss.append(s0)
+            ll.append(l0)
+            who.append(h)
+    rows, tt, ss, ll, who = map(np.array, (rows, tt, ss, ll, who))
+    n = len(t)
+    pose = dict(
+        idx=np.arange(n, dtype=int),
+        edges=np.array([[i, i + 1, 1.0] for i in range(n - 1)]),
+        kinds=np.array(["seq"] * (n - 1)),
+        resid=np.full(n - 1, 0.2),
+    )
+    ev = core.build_evidence(
+        np.array([1, 2]),
+        dict(rows=rows, t=tt, s=ss, lat=ll),
+        [np.flatnonzero(who == 0), np.flatnonzero(who == 1)],
+        pose,
+        1000.0,
+        True,
+        panel_w=1600.0,
+    )
+    fr = np.unique(rows[:, 0])
+    Lr = core.ListRows(
+        fr * 0.1 + 1.0 - core.LAG,
+        np.tile([0, 1, -1, -1, -1, -1, -1, -1], (len(fr), 1)),
+        np.ones(len(fr), bool),
+        np.zeros(len(fr), bool),
+    )
+    m = core.Model(ev, Lr, np.arange(1.0, 20.0, 0.1), 20.0)
+    right = np.array([who[ev.seg == k][0] for k in range(ev.n_seg)])
+    wrong = 1 - right
+    st_w, st_r = core.evaluate(m, wrong), core.evaluate(m, right)
+    exact = st_r.J - st_w.J
+    rf = core.Refit(m, st_w, wrong)
+    assert exact < -50.0
+    assert rf.score_quick(right) < 0.8 * exact
+    assert abs(rf.score_p1(right) - exact) < 5.0
+    assert abs(rf.score(right, sweeps=True) - exact) < 5.0
+
+
+def test_numba_hmm_ragged_matches_batch_exact():
+    from hkjc.recon import nbk
+
+    rng = np.random.default_rng(42)
+    lens = [1, 5, 20, 100, 3]
+    p_in, p_stay = 3e-3, 0.98
+    parts = [rng.normal(0.0, 1.5, ln) for ln in lens]
+    flat = np.concatenate(parts)
+    offs = np.r_[0, np.cumsum(lens)].astype(np.int64)
+    tot_lz, post_flat = nbk.hmm_ragged_e1(flat, offs, p_in, p_stay)
+    ref_lz = 0.0
+    for c, arr in enumerate(parts):
+        lz_c, post_c = nbk.hmm_batch(np.zeros((1, len(arr))), arr[None, :], p_in, p_stay)
+        ref_lz += float(lz_c[0])
+        assert np.allclose(post_flat[offs[c] : offs[c + 1]], post_c[0], atol=1e-13)
+    assert abs(tot_lz - ref_lz) < 1e-11
+
+
+def test_handoff_duplicate_splits_without_clash():
+    fr = np.array([0, 1, 2, 3, 4, 3, 4, 5, 6, 7, 8, 9])
+    t = fr * 0.1
+    s = 100.0 + 16.0 * t
+    lat = np.full(len(fr), 2.5)
+    m0 = np.arange(0, 5)
+    m1 = np.arange(5, 12)
+    seg, _links = core.segments(t, s, lat, fr, [m0, m1], cam_frames=[])
+    s0 = int(seg[0])
+    s1 = int(seg[11])
+    assert s0 != s1
+    assert fr[seg == s0].max() < fr[seg == s1].min()
+
+
+def test_segments_splits_multi_frame_handoff_duplicate():
+    from hkjc.recon.core.evidence import segments
+
+    fr_a = np.arange(0, 25)
+    fr_b = np.arange(10, 50)
+    fr = np.concatenate([fr_a, fr_b])
+    t = fr * 0.1
+    s = np.concatenate([100.0 + 1.6 * fr_a, 100.4 + 1.6 * fr_b])
+    lat = np.concatenate([np.full(len(fr_a), 2.0), np.full(len(fr_b), 2.1)])
+    members = [np.arange(0, len(fr_a)), np.arange(len(fr_a), len(fr))]
+
+    seg, _links = segments(t, s, lat, fr, members, cam_frames=np.array([], int))
+    seg_a_head = int(seg[0])
+    fr_ah = set(fr[seg == seg_a_head].tolist())
+    assert fr_ah == set(range(0, 10))
+    for k in set(seg[len(fr_a) :].tolist()):
+        assert fr_ah.isdisjoint(set(fr[seg == k].tolist()))
+    chosen = [seg_a_head] + sorted(set(seg[len(fr_a) :].tolist()))
+    seen = set()
+    for k in chosen:
+        fk = set(fr[seg == k].tolist())
+        assert seen.isdisjoint(fk)
+        seen |= fk
+    assert seen == set(range(0, 50))
+
+
+def test_warp_in_mask_flags_only_unphysical_turn_on_prefix():
+    from hkjc.recon.core.evidence import warp_in_mask
+
+    t0 = np.array([11.7, 11.8, 11.9, 12.0, 12.1, 12.2, 12.3, 12.4, 12.5, 12.6])
+    s0 = np.array([154.0, 160.0, 166.0, 172.0, 178.0, 184.0, 185.8, 187.6, 189.4, 191.2])
+    t1 = t0.copy()
+    s1 = 170.0 + 17.0 * (t1 - t1[0])
+    t = np.r_[t0, t1]
+    s = np.r_[s0, s1]
+    members = [np.arange(len(t0)), len(t0) + np.arange(len(t1))]
+    bad = warp_in_mask(t, s, members)
+    assert bad[:5].all()
+    assert not bad[5 : len(t0)].any()
+    assert not bad[len(t0) :].any()
+
+
+def test_p_horse_suppresses_same_frame_duplicate_boxes():
+    from hkjc.recon.core.constants import P_DUP, P_GHOST, P_HORSE0, P_LOW_CONF
+    from hkjc.recon.core.evidence import p_horse
+
+    rows = np.array([
+        [100, 300.0, 250.0, 40.0, 40.0, 0.72],
+        [100, 305.0, 252.0, 40.0, 40.0, 0.36],
+        [100, 500.0, 250.0, 40.0, 40.0, 0.42],
+        [100, 700.0, 250.0, 40.0, 40.0, 0.78],
+    ])
+    lat = np.array([3.0, 3.08, 6.0, 9.0])
+    s = np.array([600.0, 600.5, 620.0, 630.0])
+    tl = np.array([300, 300, 300, 300])
+    ph = p_horse(rows, lat, tl, panel_h=600.0, silk=True, s=s)
+    assert ph[0] == P_HORSE0
+    assert ph[1] == P_DUP
+    assert ph[2] == P_LOW_CONF
+    assert ph[3] == P_HORSE0
+
+    tl_short = np.array([300, 12, 300, 300])
+    ph2 = p_horse(rows, lat, tl_short, panel_h=600.0, silk=True, s=s)
+    assert ph2[1] == P_GHOST
+
+
+def test_standing_start_prior_prevents_backwards_overshoot():
+    horses = np.array([1, 2])
+    tg = np.arange(0.0, 16.01, 0.1)
+    ev = core.Evidence(
+        horses=horses, fr=np.zeros(0, int), t=np.zeros(0), s=np.zeros(0), lat=np.zeros(0),
+        p_horse=np.zeros(0), seg=np.zeros(0, int), n_seg=0, links=np.zeros((0, 3)),
+        seg_lo=np.zeros(0, int), seg_hi=np.zeros(0, int), chunk=np.zeros(0, int),
+        ch_seg=np.zeros(0, int), ch_t=np.zeros(0), ch_s=np.zeros(0), ch_l=np.zeros(0),
+        ch_sds=np.zeros(0), ch_sdl=np.zeros(0), ch_scat=np.zeros(0), cam=np.zeros(0, bool),
+    )
+    Lr = core.ListRows(np.zeros(0), np.zeros((0, 8), int), np.zeros(0, bool), np.zeros(0, bool))
+    model = core.Model(ev, Lr, tg, width=20.0)
+    obs = core.Obs(
+        h=np.array([0, 0, 0, 0, 1, 1, 1, 1]),
+        t=np.array([0.0, 12.0, 13.0, 14.0, 0.0, 12.0, 13.0, 14.0]),
+        y=np.array([0.0, 175.0, 198.0, 220.0, 0.0, 190.0, 208.0, 226.0]),
+        sd=np.array([0.3, 0.4, 0.4, 0.4, 0.3, 0.4, 0.4, 0.4]),
+    )
+    Xs, *_ = model.solve_s(obs)
+    assert Xs.min() > -0.5
+
+
+def test_statements_and_list_chains_with_external_orders():
+    from hkjc.recon.core.constants import LIST_RATE
+    from hkjc.recon.core.orders import ListRows, list_chains, statement_weights, statements
+
+    L = ListRows(
+        tau=np.array([10.0, 10.5]),
+        slots=np.array([[0, 1, 2, 3, -1, -1, -1, -1], [0, 1, 2, 3, -1, -1, -1, -1]]),
+        full=np.array([True, True]),
+        same=np.array([False, True]),
+        rate=np.array([1.0, 1.0]),
+    )
+    ext = dict(tau=np.array([5.0]), a=np.array([0]), b=np.array([3]), eps=np.array([0.04]), weight=np.array([1.0]))
+    St = statements(L, 4, ext_orders=ext)
+    assert St.ext.sum() == 1 and (~St.ext).sum() == 6
+    d_ok = np.full(len(St.a), 5.0)
+    d_bad = np.where(St.ext, -5.0, 5.0)
+    j_ok, pf, om, pw = list_chains(L, St, core.orders._p_order(d_ok, St.eps)[1], 4, d_ok)
+    j_bad, *_ = list_chains(L, St, core.orders._p_order(d_bad, St.eps)[1], 4, d_bad)
+    assert j_bad > j_ok + 5.0
+    wt = statement_weights(St, pf, om, pw)
+    assert wt[St.ext][0] == 1.0
+    assert np.all(wt[~St.ext] > 0.0) and np.all(wt[~St.ext] <= 1.0)
+    L_def = ListRows(L.tau, L.slots, L.full, L.same)
+    St_def = statements(L_def, 4)
+    assert np.allclose(St_def.rate, LIST_RATE)

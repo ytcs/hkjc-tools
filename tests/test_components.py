@@ -529,3 +529,42 @@ def test_legend_slot_crops_use_the_given_row():
     b = ocr._legend_slot_crops(p, 8, row=505)
     assert np.array_equal(a[0], p[433:471, max(0, ocr._legend_slot_x(945, 8)[0] - 22):ocr._legend_slot_x(945, 8)[0] + 16])
     assert not np.array_equal(a[0], b[0])
+
+
+def test_finish_gaps_prefers_exact_shared_frame():
+    from hkjc.recon import finishcam
+
+    lx, reads = 900.0, []
+    for u in range(40):
+        x1 = 1500.0 - 20.0 * u
+        reads.append((u, u, x1, 300.0, 1, 0.95))
+        x2 = x1 + 100.0
+        if x2 > 950.0:
+            reads.append((u, u, x2, 400.0, 2, 0.95))
+    sc = dict(line_x=lx, reads=np.array(reads, float), overhead=True)
+    _order, gaps, _u = finishcam.finish_gaps(sc)
+    assert abs((gaps[2] - gaps[1]) - 100.0) < 1.0
+
+
+def test_finishcam_tracks_rejects_static_object_after_median_filter():
+    from hkjc.recon import finishcam
+
+    reads = np.array([
+        [10, 10, 1100.0, 347.0, 7, 0.8],
+        [146, 146, 704.5, 347.0, 7, 0.9],
+        [147, 147, 704.5, 347.0, 7, 0.9],
+        [148, 148, 704.5, 347.0, 7, 0.9],
+        [149, 149, 704.5, 347.0, 7, 0.9],
+        [150, 150, 704.5, 347.0, 7, 0.9],
+        [160, 160, 500.0, 347.0, 7, 0.8],
+    ], float)
+    tr = finishcam.tracks(dict(reads=reads, overhead=False))
+    assert 7 not in tr
+
+
+def test_film_speed_consistent_rejects_backwards_crossing():
+    from hkjc.recon import film
+
+    got = {200: 50.0, 100: 44.0, 50: 59.0}
+    kept = film._speed_consistent(got)
+    assert 100 not in kept

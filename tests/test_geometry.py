@@ -163,3 +163,16 @@ def test_refine_rail_nearest_equals_strongest_on_a_single_rail():
     b = rails.refine_rail(img, cnt, to_px, Rail, 1, ok)
     assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
     assert np.abs(a[0][:, 1] - 100).max() < 0.5
+
+
+def test_rails_ridge_response_does_not_wrap_and_project_handles_k1():
+    L = np.zeros((20, 12), np.float32)
+    L[:, 0] = 200.0
+    S = np.zeros_like(L)
+    V = np.ones_like(L)
+    R = rails.ridge_response(L, S, V, half_w=2, ctx=4, along=1)
+    assert R[:, -1].max() == 0.0
+    Rpts = np.array([[0.0, 0.0], [10.0, 0.0]])
+    rf = rails.RailFrame.from_points(Rpts, inner=1)
+    s, lat = rf.project(np.array([[5.0, 2.0]]), s_hint=np.array([0.0]), window=1.0)
+    assert len(s) == 1 and np.isfinite(s[0]) and np.isfinite(lat[0])

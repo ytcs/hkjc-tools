@@ -40,3 +40,13 @@ def test_render_gate_keeps_discs_after_the_odometer_text_leaves():
     p[:160] = (60, 60, 60)  # top strip: the render's dark overlay band, no turf
     assert not render_active(p, style="circle")  # strict: no odometer text
     assert render_active(p, relaxed=True, style="circle")  # the render has started: discs suffice
+
+
+def test_circles_saturated_disc_returns_centroid():
+    import cv2
+
+    panel = np.zeros((160, 160, 3), np.uint8)
+    cv2.circle(panel, (80, 80), 30, (230, 120, 20), -1)
+    dets = circles.centres(panel)
+    assert len(dets) == 1
+    assert abs(dets[0, 0] - 80.0) <= 1.0 and abs(dets[0, 1] - 80.0) <= 1.0

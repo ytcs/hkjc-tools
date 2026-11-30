@@ -95,3 +95,45 @@ def test_finish_warp_is_identity_before_the_last_section_and_c1():
         assert abs(np.interp(tf, t, w) - wf) < 1e-9 and np.all(np.diff(w) > 0)
         dw = np.diff(w) / np.diff(t)
         assert np.max(np.abs(np.diff(dw))) < 1e-3  # no slope jump at 50 s or at the finish
+
+
+def test_official_retime_corrects_large_200m_bend_lag_preserving_400m():
+    from scipy.interpolate import PchipInterpolator
+
+    from hkjc.recon import calibration as cal
+
+    class _FakeInfo:
+        distance = 1000.0
+
+        def official_boundaries(self):
+            return [800.0, 400.0, 0.0], {1: np.array([13.0, 34.0, 57.0]), 2: np.array([12.5, 33.5, 57.2])}
+
+        def official_subsplits(self):
+            return [600.0, 200.0], {1: np.array([23.5, 45.5]), 2: np.array([23.0, 45.3])}
+
+        def official_finish(self):
+            return {1: 57.0, 2: 57.2}
+
+        def official_placing(self):
+            return {1: 1, 2: 2}
+
+    t = np.arange(0.0, 60.01, 0.1)
+    s1 = PchipInterpolator([0.0, 34.0, 45.85, 57.0, 60.0], [0.0, 600.0, 800.0, 1000.0, 1050.0])(t)
+    s2 = PchipInterpolator([0.0, 33.5, 45.32, 57.2, 60.0], [0.0, 600.0, 800.0, 1000.0, 1050.0])(t)
+    paths = {
+        1: Path(1, t, s1, np.full_like(t, 12.0), np.full_like(t, 0.2), np.full_like(t, 0.2), np.ones_like(t)),
+        2: Path(2, t, s2, np.full_like(t, 2.0), np.full_like(t, 0.2), np.full_like(t, 0.2), np.ones_like(t)),
+    }
+    out, _w = cal.official_retime(paths, _FakeInfo(), tie_step=1e-4)
+    assert abs(float(np.interp(600.0, out[1].s, out[1].t)) - 34.0) < 1e-6
+    assert abs(float(np.interp(600.0, out[2].s, out[2].t)) - 33.5) < 1e-6
+    t1_200 = float(np.interp(800.0, out[1].s, out[1].t))
+    assert abs(t1_200 - 45.5) <= cal.SUB_DEAD_ZONE + 0.01
+    assert abs(float(np.interp(1000.0, out[1].s, out[1].t)) - 57.0) < 0.01
+    assert abs(float(np.interp(1000.0, out[2].s, out[2].t)) - 57.2) < 0.01
+    v1 = np.diff(out[1].s) / np.diff(out[1].t)
+    tm1 = 0.5 * (out[1].t[:-1] + out[1].t[1:])
+    a1 = np.diff(v1) / np.diff(tm1)
+    ta1 = 0.5 * (tm1[:-1] + tm1[1:])
+    a_at_tl = float(np.max(np.abs(a1[(ta1 >= 33.0) & (ta1 <= 35.0)])))
+    assert a_at_tl < 0.5, f"Velocity kink at 400 m boundary: {a_at_tl:.2f} m/s^2"

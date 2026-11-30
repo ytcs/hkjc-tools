@@ -87,3 +87,11 @@ def test_onset_prefers_largest_absolute_drop_over_sparse_high_relative_drop():
     G[55:, 5, :] = 0.02
     f = start.onset(G, 0, 110)
     assert f is not None and 38.5 <= f <= 41.5
+
+
+def test_start_onset_handles_noisy_early_frame_without_blowup():
+    G = np.full((80, 4, 6), 0.2)
+    G[30:, 1, :] = 0.02
+    G[22, 1, :] = 0.0
+    f = start.onset(G, 10, 40)
+    assert f is not None and 20.0 <= f <= 35.0
