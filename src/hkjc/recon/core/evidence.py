@@ -28,6 +28,8 @@ from .constants import (
     DUP_LAT,
     DUP_MAX_OVL,
     DUP_S,
+    DUP_SEG_FRAC,
+    DUP_SEG_MAX,
     EDGE_PX,
     ENC_LAT,
     ENC_S,
@@ -49,6 +51,7 @@ from .constants import (
     P_EDGE,
     P_GHOST,
     P_HORSE0,
+    P_LOW_CONF,
     READ_ERR,
     READ_ERR_DROP,
     READ_ERR_TOUCH,
@@ -203,9 +206,11 @@ def p_horse(rows, lat, trk_len, panel_h: float, silk: bool = True, s=None) -> np
                             iou = inter / (area[a] + area[b] - inter)
                             if iou < DUP_BOX_IOU or min(cf[a], cf[b]) >= DUP_BOX_CONF:
                                 continue
-                        # Pick loser: short tracklet loses to long; otherwise lower YOLO confidence loses
+                        # Pick loser: short tracklet loses to long; within 0.08 conf, shorter tracklet loses; else lower conf
                         if (tl[a] < GHOST_TRACK) != (tl[b] < GHOST_TRACK):
                             loser = a if tl[a] < GHOST_TRACK else b
+                        elif abs(cf[a] - cf[b]) < 0.08 and tl[a] != tl[b]:
+                            loser = a if tl[a] < tl[b] else b
                         else:
                             loser = a if (cf[a], tl[a]) < (cf[b], tl[b]) else b
                         if tl[loser] < GHOST_TRACK:
@@ -216,7 +221,8 @@ def p_horse(rows, lat, trk_len, panel_h: float, silk: bool = True, s=None) -> np
     if silk and len(rows):  # a box wholly inside the list band is one of its icons: a horse there is hidden
         zone |= rows[:, 2] - rows[:, 4] / 2 >= legend_top(rows[:, 2], panel_h) + 4
     over, _near = occluder_edge(rows, panel_h, silk) if len(rows) else (zone, zone)
-    return np.where(zone, P_GHOST, np.where(dup, P_DUP, np.where(over, P_EDGE, P_HORSE0)))
+    low_c = (rows[:, 5] < 0.50) if len(rows) else zone
+    return np.where(zone, P_GHOST, np.where(dup, P_DUP, np.where(over, P_EDGE, np.where(low_c, P_LOW_CONF, P_HORSE0))))
 
 
 def warp_in_mask(t, s, members) -> np.ndarray:
@@ -530,6 +536,13 @@ def build_evidence(horses, T, members, pose, panel_h, silk_style, nums=None, sil
     lone = seg < 0  # detections in no tracklet: one segment each
     seg[lone] = seg.max() + 1 + np.arange(lone.sum())
     n_seg = int(seg.max()) + 1
+    # Propagate duplicate suppression to short segments where >= DUP_SEG_FRAC of frames are duplicates
+    if n_seg:
+        seg_n = np.bincount(seg, minlength=n_seg)
+        seg_dup = np.bincount(seg, (ph <= P_DUP).astype(float), minlength=n_seg)
+        dup_seg = (seg_n <= DUP_SEG_MAX) & (seg_dup >= DUP_SEG_FRAC * np.maximum(seg_n, 1))
+        if dup_seg.any():
+            ph = np.where(dup_seg[seg], np.minimum(ph, P_DUP), ph)
     tcam = np.sort(np.unique(t[np.isin(fr, camf)]))
     if len(tcam):
         i = np.clip(np.searchsorted(tcam, t), 1, len(tcam)) - 1

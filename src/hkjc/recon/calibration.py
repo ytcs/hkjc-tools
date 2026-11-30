@@ -90,6 +90,32 @@ def finish_warp(tl: float, tf: float, wf: float, t: np.ndarray) -> np.ndarray:
     return np.where(t <= tl, t, np.where(t >= tf, wf + m * (t - tf), seg))
 
 
+def section_warp(kt: np.ndarray, kw: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """Strictly increasing C1 map t -> w: identity up to ``kt[0]``, monotone cubic Hermite through ``(kt, kw)``
+    with unit entry slope ``w'(kt[0]) = 1`` (exact C1 join to identity), linear continuation after ``kt[-1]``."""
+    from scipy.interpolate import CubicHermiteSpline
+
+    h = np.diff(kt)
+    m = np.diff(kw) / h
+    d = np.empty_like(kt)
+    d[0] = min(1.0, 3.0 * m[0])
+    d[-1] = m[-1]
+    if len(m) > 1:
+        w1, w2 = 2 * h[1:] + h[:-1], h[1:] + 2 * h[:-1]
+        d[1:-1] = (w1 + w2) / (w1 / m[:-1] + w2 / m[1:])
+        # Fritsch-Carlson clamp for guaranteed monotonicity on every sub-interval
+        for i in range(len(m)):
+            alpha, beta = d[i] / m[i], d[i + 1] / m[i]
+            r2 = alpha * alpha + beta * beta
+            if r2 > 9.0:
+                tau = 3.0 / np.sqrt(r2)
+                if i > 0:
+                    d[i] *= tau
+                d[i + 1] *= tau
+    seg = CubicHermiteSpline(kt, kw, d)(np.clip(t, kt[0], kt[-1]))
+    return np.where(t <= kt[0], t, np.where(t >= kt[-1], kw[-1] + d[-1] * (t - kt[-1]), seg))
+
+
 def monotone_warp(kt: np.ndarray, kw: np.ndarray, t: np.ndarray) -> np.ndarray:
     """Strictly increasing C1 Fritsch-Butland (PCHIP) cubic Hermite warp through knots (kt -> kw)."""
     from scipy.interpolate import CubicHermiteSpline
@@ -106,13 +132,23 @@ def monotone_warp(kt: np.ndarray, kw: np.ndarray, t: np.ndarray) -> np.ndarray:
     return np.where(t > kt[-1], kw[-1] + d[-1] * (t - kt[-1]), w)
 
 
+# Soft dead-zone (s) for interior 200 m sub-split retiming (matches the 0.04 s official quantization step)
+SUB_DEAD_ZONE = 0.04
+SUB_SLOPE_BOUNDS = (0.82, 1.22)
+
+
 def official_retime(paths: dict, info, tie_step: float) -> tuple[dict, dict]:
-    """Locally C1-warp each horse's last section so its line crossing matches the official photo-finish time."""
+    """Locally C1-warp each horse's last section (t >= tl at 400 m) so its line crossing matches the official
+    photo-finish time and any large (> SUB_DEAD_ZONE) 200 m AVV bend-exit lag is smoothly removed."""
     bnd, cum = info.official_boundaries()
+    spts, scum = info.official_subsplits()
     fin = info.official_finish()
     placing = info.official_placing()
     default_place = max(placing.values(), default=0) + 1
     D = info.distance
+
+    # Visible 200 m sub-split index (hidden automatically by MaskedRace when 400 m, finish, or subsplit is masked)
+    sub200_idx = next((i for i, b in enumerate(spts) if abs(float(b) - 200.0) < 1.0), None)
 
     targets = {h: ([0.0], [c[-1]]) for h, c in cum.items() if bnd and bnd[-1] == 0.0 and np.isfinite(c[-1])}
     for h, ft in fin.items():
@@ -149,7 +185,23 @@ def official_retime(paths: dict, info, tie_step: float) -> tuple[dict, dict]:
         kt_a, kw_a = np.array(kt), np.array(kw)
         tl = float(np.interp(D - bnd[-2], s_mono, p.t)) if len(bnd) >= 2 and s_mono[0] < D - bnd[-2] else None
         if tl is not None and tl < kt_a[-1] and tl < kw_a[-1]:
-            w = finish_warp(tl, kt_a[-1], kw_a[-1], p.t)
+            w = None
+            if sub200_idx is not None and h in scum and np.isfinite(scum[h][sub200_idx]):
+                tc2 = float(scum[h][sub200_idx])
+                if s_mono[0] < D - 200.0 <= s_mono[-1]:
+                    tp2 = float(np.interp(D - 200.0, s_mono, p.t))
+                    r2 = tc2 - tp2
+                    if tl + 1.0 < tp2 < kt_a[-1] - 1.0 and abs(r2) > SUB_DEAD_ZONE:
+                        kw2 = tp2 + float(np.sign(r2)) * (abs(r2) - SUB_DEAD_ZONE)
+                        m1 = (kw2 - tl) / (tp2 - tl)
+                        m2 = (kw_a[-1] - kw2) / (kt_a[-1] - tp2)
+                        lo_m, hi_m = SUB_SLOPE_BOUNDS
+                        if lo_m <= m1 <= hi_m and lo_m <= m2 <= hi_m:
+                            kt3 = np.array([tl, tp2, kt_a[-1]])
+                            kw3 = np.array([tl, kw2, kw_a[-1]])
+                            w = section_warp(kt3, kw3, p.t)
+            if w is None:
+                w = finish_warp(tl, kt_a[-1], kw_a[-1], p.t)
         else:
             w = monotone_warp(kt_a, kw_a, p.t)
         warp[h] = float(np.max(np.abs(kw_a - kt_a)))

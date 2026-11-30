@@ -1407,6 +1407,26 @@ class RaceRun:
             if dt is not None:
                 t_w += dt
                 self.log(f"   finish: camera clock {dt:+.3f} s onto the official finish")
+        # Robust outlier rejection against high-confidence observed render paths: drops finish-camera cloth OCR
+        # misreads (e.g. a backmarker misread at the front, or winner misread behind) that disagree by > 0.45 s.
+        res = {h: (t_w + gaps[h] / C) - t_cross[h] for h in sds if np.isfinite(t_cross.get(h, np.nan))}
+        if len(res) >= 4:
+            vals = np.array(list(res.values()))
+            best_in = np.zeros(len(vals), bool)
+            for v0 in vals:
+                inl = np.abs(vals - v0) <= 0.25
+                if inl.sum() > best_in.sum():
+                    best_in = inl
+            if best_in.sum() >= 4:
+                dt_mode = float(np.median(vals[best_in]))
+                if not self._official_clock and abs(dt_mode) > 0.30:
+                    t_w -= dt_mode
+                    res = {h: r - dt_mode for h, r in res.items()}
+                    self.log(f"   finish: shifted camera clock {-dt_mode:+.3f} s onto {int(best_in.sum())}-horse inlier mode")
+                drop = {h for h, r in res.items() if abs(r) > 0.45}
+                if drop:
+                    sds = {h: sd for h, sd in sds.items() if h not in drop}
+                    self.log(f"   finish: dropped {len(drop)} outlier cloth reads: {sorted(drop)}")
         return [
             fusion.Obs(
                 np.array([t_w + gaps[h] / C]),

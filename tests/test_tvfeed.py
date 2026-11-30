@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from hkjc.recon import core, tvfeed
-from hkjc.recon.core.constants import LIST_RATE, P_DUP, P_GHOST, P_HORSE0
+from hkjc.recon.core.constants import LIST_RATE, P_DUP, P_GHOST, P_HORSE0, P_LOW_CONF
 from hkjc.recon.core.evidence import p_horse, warp_in_mask
 from hkjc.recon.core.orders import ListRows, list_chains, statement_weights, statements
 
@@ -32,18 +32,20 @@ def test_p_horse_suppresses_long_tracklet_double_box():
     rows = np.array([
         [100, 300.0, 250.0, 40.0, 40.0, 0.72],
         [100, 305.0, 252.0, 40.0, 40.0, 0.36],
-        [100, 500.0, 250.0, 40.0, 40.0, 0.42],  # isolated low-conf horse -> stays P_HORSE0
+        [100, 500.0, 250.0, 40.0, 40.0, 0.42],  # isolated low-conf horse -> P_LOW_CONF
+        [100, 700.0, 250.0, 40.0, 40.0, 0.78],  # isolated normal-conf horse -> P_HORSE0
     ])
-    lat = np.array([3.0, 3.08, 6.0])
-    s = np.array([600.0, 600.5, 620.0])
-    tl = np.array([300, 300, 300])
+    lat = np.array([3.0, 3.08, 6.0, 9.0])
+    s = np.array([600.0, 600.5, 620.0, 630.0])
+    tl = np.array([300, 300, 300, 300])
     ph = p_horse(rows, lat, tl, panel_h=600.0, silk=True, s=s)
     assert ph[0] == P_HORSE0
     assert ph[1] == P_DUP
-    assert ph[2] == P_HORSE0
+    assert ph[2] == P_LOW_CONF
+    assert ph[3] == P_HORSE0
 
     # When the loser is short-lived (< GHOST_TRACK), it still gets P_GHOST
-    tl_short = np.array([300, 12, 300])
+    tl_short = np.array([300, 12, 300, 300])
     ph2 = p_horse(rows, lat, tl_short, panel_h=600.0, silk=True, s=s)
     assert ph2[1] == P_GHOST
 
@@ -135,3 +137,83 @@ def test_statements_and_list_chains_with_external_orders():
     L_def = ListRows(L.tau, L.slots, L.full, L.same)
     St_def = statements(L_def, 4)
     assert np.allclose(St_def.rate, LIST_RATE)
+
+
+def test_official_retime_corrects_large_200m_bend_lag_preserving_400m():
+    from hkjc.recon import calibration as cal
+    from hkjc.recon.fusion import Path
+
+    class _FakeInfo:
+        distance = 1000.0
+
+        def official_boundaries(self):
+            return [800.0, 400.0, 0.0], {1: np.array([13.0, 34.0, 57.0]), 2: np.array([12.5, 33.5, 57.2])}
+
+        def official_subsplits(self):
+            # Horse 1 officially crossed 200 m (s=800) at 45.5 s, horse 2 at 45.3 s
+            return [600.0, 200.0], {1: np.array([23.5, 45.5]), 2: np.array([23.0, 45.3])}
+
+        def official_finish(self):
+            return {1: 57.0, 2: 57.2}
+
+        def official_placing(self):
+            return {1: 1, 2: 2}
+
+    t = np.arange(0.0, 60.01, 0.1)
+    # Smooth C1 input path with a +0.35 s (~6 m) AVV bend-exit lag at s=800 (crosses s=800 at 45.85 s instead of 45.5 s)
+    from scipy.interpolate import PchipInterpolator
+
+    s1 = PchipInterpolator([0.0, 34.0, 45.85, 57.0, 60.0], [0.0, 600.0, 800.0, 1000.0, 1050.0])(t)
+    # Horse 2 is already within dead-zone at s=800 (45.32 vs 45.30)
+    s2 = PchipInterpolator([0.0, 33.5, 45.32, 57.2, 60.0], [0.0, 600.0, 800.0, 1000.0, 1050.0])(t)
+    paths = {
+        1: Path(1, t, s1, np.full_like(t, 12.0), np.full_like(t, 0.2), np.full_like(t, 0.2), np.ones_like(t)),
+        2: Path(2, t, s2, np.full_like(t, 2.0), np.full_like(t, 0.2), np.full_like(t, 0.2), np.ones_like(t)),
+    }
+    out, _w = cal.official_retime(paths, _FakeInfo(), tie_step=1e-4)
+    # 400 m (s=600) stays bitwise untouched for both horses
+    assert abs(float(np.interp(600.0, out[1].s, out[1].t)) - 34.0) < 1e-6
+    assert abs(float(np.interp(600.0, out[2].s, out[2].t)) - 33.5) < 1e-6
+    # Horse 1's 200 m (s=800) lag reduced from 0.35 s down to dead-zone (~0.04 s)
+    t1_200 = float(np.interp(800.0, out[1].s, out[1].t))
+    assert abs(t1_200 - 45.5) <= cal.SUB_DEAD_ZONE + 0.01
+    # Both finish crossings stay exact
+    assert abs(float(np.interp(1000.0, out[1].s, out[1].t)) - 57.0) < 0.01
+    assert abs(float(np.interp(1000.0, out[2].s, out[2].t)) - 57.2) < 0.01
+    # C1 continuity at 400 m boundary (t=34.0): no velocity kink across tl
+    v1 = np.diff(out[1].s) / np.diff(out[1].t)
+    tm1 = 0.5 * (out[1].t[:-1] + out[1].t[1:])
+    a1 = np.diff(v1) / np.diff(tm1)
+    ta1 = 0.5 * (tm1[:-1] + tm1[1:])
+    a_at_tl = float(np.max(np.abs(a1[(ta1 >= 33.0) & (ta1 <= 35.0)])))
+    assert a_at_tl < 0.5, f"Velocity kink at 400 m boundary: {a_at_tl:.2f} m/s^2"
+
+
+def test_segments_splits_multi_frame_handoff_duplicate():
+    from hkjc.recon.core.evidence import segments
+
+    # Tracklet A (25 frames: 0..24) and Tracklet B (40 frames: 10..49) overlap on 15 frames (10..24)
+    # boxing the exact same horse within 0.4 m and 0.1 lanes (e.g. 20250105_ST_9 seg 23/13)
+    fr_a = np.arange(0, 25)
+    fr_b = np.arange(10, 50)
+    fr = np.concatenate([fr_a, fr_b])
+    t = fr * 0.1
+    s = np.concatenate([100.0 + 1.6 * fr_a, 100.4 + 1.6 * fr_b])
+    lat = np.concatenate([np.full(len(fr_a), 2.0), np.full(len(fr_b), 2.1)])
+    members = [np.arange(0, len(fr_a)), np.arange(len(fr_a), len(fr))]
+
+    seg, _links = segments(t, s, lat, fr, members, cam_frames=np.array([], int))
+    # Tracklet A's non-overlapping prefix (frames 0..9) must not share any frame with Tracklet B's pieces
+    seg_a_head = int(seg[0])
+    fr_ah = set(fr[seg == seg_a_head].tolist())
+    assert fr_ah == set(range(0, 10))
+    for k in set(seg[len(fr_a) :].tolist()):
+        assert fr_ah.isdisjoint(set(fr[seg == k].tolist()))
+    # Every frame 0..49 is covered by mutually disjoint segments that can share one horse
+    chosen = [seg_a_head] + sorted(set(seg[len(fr_a) :].tolist()))
+    seen = set()
+    for k in chosen:
+        fk = set(fr[seg == k].tolist())
+        assert seen.isdisjoint(fk)
+        seen |= fk
+    assert seen == set(range(0, 50))

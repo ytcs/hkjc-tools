@@ -18,13 +18,15 @@ DT = 0.1
 SD_S, SD_L = 0.8, 0.35  # m, render units: per-detection white noise
 CHUNK = 0.5  # s: a segment's detections are summarised by their mean per CHUNK
 SD_S_COMMON, SD_L_COMMON = 0.25, 0.15  # correlated part of a chunk mean's error (not averaged away)
-CLUTTER = 16.0  # -2 log: a detection of P(horse) = P_HORSE0 left as clutter, against a perfect fit
+CLUTTER = 8.5  # -2 log per det; positive above P_EDGE=0.50 (+1.55) and negative at P_DUP=0.15 (-1.92)
 P_HORSE0 = 0.97
 P_GHOST = 0.01  # P(horse) of a short-lived low-confidence box in an overlay zone (legend band, corner, text, edge)
 P_DUP = 0.15  # P(horse) of a long-tracklet same-frame double-box overlapping a higher-confidence box
+P_LOW_CONF = 0.70  # P(horse) of an unoccluded low-confidence (conf < 0.50) YOLO detection
 GHOST_TRACK, GHOST_CONF, GHOST_TEXT_SIZE = 50, 0.75, 0.70
 GHOST_EDGE_X, GHOST_EDGE_LAT, GHOST_CORNER_X = 40.0, 6.0, 60.0
 DUP_BOX_S, DUP_BOX_LAT, DUP_BOX_IOU, DUP_BOX_CONF = 0.85, 0.30, 0.38, 0.60
+DUP_SEG_MAX, DUP_SEG_FRAC = 30, 0.30  # short segment with >=30% same-spot duplicate frames -> whole segment P_DUP
 WARP_WIN, WARP_V_MAX, WARP_V_MIN = 1.2, 26.0, 4.0  # s, m/s, m/s: render turn-on sprite warp-in filter
 LEGEND_BAND = 62  # px below the legend top occupied by number boxes and silk icons
 # known occluders (the list band at the panel bottom, the disclaimer text at the top): a box overlapping one is a
@@ -38,12 +40,12 @@ ENC_T, ENC_S, ENC_LAT = 0.2, 3.0, 1.5  # another tracklet starts or ends here (s
 CAM_RESID = 1.5  # px: a sequential pose step with a larger residual (or none) is a render camera transition
 CAM_SD_S, CAM_SD_L = 1.0, 0.5  # extra chunk sd within CAM_WIN of a camera transition
 CAM_WIN = 0.3  # s
-DUP_MAX_OVL = 4  # overlapping render frames at a tracklet handoff that qualify as a duplicate box
-DUP_S, DUP_LAT = 1.0, 0.20  # m, render units: box proximity of a handoff duplicate (same horse boxed twice)
+DUP_MAX_OVL = 30  # overlapping render frames (<=3 s) at a tracklet handoff that qualify as a duplicate box
+DUP_S, DUP_LAT = 1.0, 0.30  # m, render units: box proximity of a handoff duplicate (same horse boxed twice)
 LINK_TRACK, LINK_WEAK, LINK_CROSS = 4.0, 1.0, 2.0  # -2 log link rewards: tracker continuity / jump or camera / cross
 CROSS_GAP, CROSS_S, CROSS_LAT = 1.0, 3.0, 1.0
 # physics prior (as fusion.Prior)
-A_SD_S, A_SD_START, A_SD_SETTLE, T_LAUNCH, T_START = 1.2, 6.0, 2.5, 3.0, 6.0
+A_SD_S, A_SD_START, A_SD_SETTLE, T_LAUNCH, T_START = 0.85, 6.0, 2.5, 3.0, 6.0
 A_SD_L, VL_SD, L_MIN = 0.25, 2.0, 0.3
 S0_SD, V0, V0_SD, V0_START_SD = 100.0, 16.0, 8.0, 0.5  # proper prior at grid start (v0_sd=0.5 for standing gate start)
 # running-order list
