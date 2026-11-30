@@ -99,14 +99,14 @@ def test_tv_bar_merge_modes_and_mask():
     assert m2.tau.min() < 10.0  # pre-render rows prepended
     assert len(m2.tau) == info2["tv_used"] + len(ren_ok.tau)  # zero double-counting on overlap
 
-    # Mode 3: corrupt render legend (reversed order!) -> TV replaces overlapping render, keeps post-TV render
+    # Mode 3: corrupt render legend (reversed order!) -> discard corrupt render legend completely, trust TV bar alone
     ren_bad_sl = np.tile(np.arange(7, -1, -1), (len(ren_ts), 1))
     ren_bad = ListRows(ren_ts, ren_bad_sl, np.ones(len(ren_ts), bool), np.zeros(len(ren_ts), bool))
     m3, info3 = tvfeed.merge_legend_with_tv(ren_bad, tv_lr, horses)
     assert info3["mode"] == "tv_replaces_corrupt_render"
     assert info3["agree"] < 0.1
-    # Post-TV-bar render rows (> tv_lr.tau.max() + 1.0) are preserved
-    assert (m3.tau > tv_lr.tau.max() + 1.0).any()
+    assert len(m3.tau) == len(tv_lr.tau)
+    assert m3.tau.max() <= tv_lr.tau.max()
 
     # Mask compliance: keep_fn filters TV bar rows cleanly
     masked_tv = tvfeed.tv_bar_to_list_rows(tv_bar, horses, keep_fn=lambda tau: tau < 15.0)

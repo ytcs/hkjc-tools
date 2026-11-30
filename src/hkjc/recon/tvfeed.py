@@ -10,7 +10,7 @@ Extracts clean, cleanly-gated evidence from the TV broadcast replay (``data_cach
    - Over the overlap window on silk races, checks time-lagged pairwise agreement between the TV bar and the AVV
      legend: when they agree (normal races, where the TV bar is a ~1.6 s delayed copy of the AVV legend), keeps the
      AVV legend alone to avoid double-counting; when they diverge sharply (corrupt AVV legend, ``max_A < 0.85``),
-     replaces the overlapping corrupt AVV legend rows with the TV bar while retaining post-TV-bar finish legend rows.
+     discards the corrupt AVV legend in full and trusts the TV bar alone.
    - Respects ``Mask(legend=...)`` identically to the render legend so masked-legend evaluation stays leak-free.
 """
 
@@ -327,9 +327,10 @@ def merge_legend_with_tv(ren_lr: ListRows, tv_lr: ListRows, horses) -> tuple[Lis
     """Non-redundant merge of AVV render legend ``ren_lr`` with TV running-order bar ``tv_lr``:
     - Disc-era (empty ``ren_lr``): use all of ``tv_lr``.
     - Pre-render window (``tau < ren_lr.tau.min() - 0.5``): always prepend ``tv_lr`` rows.
-    - Overlap window: if TV vs render agreement < ``CORRUPT_AGREE_THR`` on >= ``CORRUPT_MIN_ROWS`` rows, replace the
-      overlapping corrupt render legend rows with ``tv_lr`` (keeping post-TV-bar finish render rows); otherwise keep
-      ``ren_lr`` alone on the overlap so delayed copies are never double-counted.
+    - Overlap window: if TV vs render agreement < ``CORRUPT_AGREE_THR`` on >= ``CORRUPT_MIN_ROWS`` rows, discard the
+      proven-corrupt render legend in full and use ``tv_lr`` alone (avoiding corrupt render-legend rows in the final
+      stretch after the TV bar fades out); otherwise keep ``ren_lr`` alone on the overlap so delayed copies are never
+      double-counted.
     Returns ``(merged_ListRows, info_dict)``.
     """
     if not len(tv_lr.tau):
@@ -342,13 +343,8 @@ def merge_legend_with_tv(ren_lr: ListRows, tv_lr: ListRows, horses) -> tuple[Lis
     tv_rate = tv_lr.rate if tv_lr.rate is not None else np.full(len(tv_lr.tau), TV_ROW_RATE, float)
 
     if n_ovl >= CORRUPT_MIN_ROWS and agree < CORRUPT_AGREE_THR:
-        # Render legend diverged sharply from TV bar: trust TV bar over its span, keep render legend after TV ends
-        tv_end = float(tv_lr.tau.max()) + 1.0
-        post = ren_lr.tau > tv_end
-        ren_post = ListRows(ren_lr.tau[post], ren_lr.slots[post], ren_lr.full[post], ren_lr.same[post],
-                            ren_lr.partner, ren_rate[post])
-        merged = _concat_list_rows([tv_lr, ren_post], horses)
-        return merged, dict(mode="tv_replaces_corrupt_render", tv_used=len(tv_lr.tau), agree=round(agree, 4))
+        # Render legend diverged sharply from TV bar: discard corrupt render legend completely, trust TV bar alone
+        return tv_lr, dict(mode="tv_replaces_corrupt_render", tv_used=len(tv_lr.tau), agree=round(agree, 4))
 
     # Normal silk race: prepend pre-render TV bar rows only (no double-counting on overlap)
     pre_m = tv_lr.tau < float(ren_lr.tau.min()) - 0.5
