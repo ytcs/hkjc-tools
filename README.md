@@ -95,8 +95,10 @@ src/hkjc/recon/   race info + videos -> paths
     contract.py   output contract: path quality flags (valid, pos_ok, recon_ok), calibrated uncertainty, contract.json
     validate.py   fixed gates on the video-only paths vs the full official record
     audit.py      label-free consistency invariants of a reconstruction (audit.json)
-src/hkjc/model/   downstream race-modelling features from reconstructed paths
+src/hkjc/model/   downstream race-modelling features, L2 trip expectation, and L1+L4 rating filter
     featurize.py  era-bridged lat_m_cal, lane_units, clearance, cover, bend-early/exit ground loss, probabilistic traffic
+    trip.py       causal pre-race L2 trip-expectation features, ridge predictor, and expected trip cost
+    rating_filter.py consolidated NumPy/JAX L1+L4 state-space rating filter, quadrature pricing, and Benter L5 eval
 docs/RECON.md     architecture: stages, artifacts, mask and held-out evaluation, gates, environment, known limitations
 docs/HKJC_*.md    HKJC data sources and track specifications
 models/           detector and render-appearance weights (git-ignored)
