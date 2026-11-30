@@ -49,7 +49,7 @@ def door_grid(path, nmax: int) -> np.ndarray:
     return np.array(out, float).reshape(-1, len(DOOR_HUES), NR, NC).transpose(1, 0, 2, 3)
 
 
-def onset(G, lo, hi, *, w=8, rel_min=0.25, abs_min=0.01, persist=0.7, plen=40, share=0.6):
+def onset(G, lo, hi, *, w=8, rel_min=0.35, abs_min=0.05, persist=0.7, plen=40, share=0.6):
     """Sub-frame index of the doors opening in grid series ``G`` within [lo, hi), or None."""
     D = G.mean(2)
     best = (0.0, None, None)

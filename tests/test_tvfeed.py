@@ -108,6 +108,14 @@ def test_tv_bar_merge_modes_and_mask():
     assert len(m3.tau) == len(tv_lr.tau)
     assert m3.tau.max() <= tv_lr.tau.max()
 
+    # Mode 3b: moderately corrupt render legend (~0.86 agreement, 4/28 inverted pairs) -> still discarded (< 0.90)
+    ren_mod_sl = np.tile(np.array([0, 3, 2, 1, 4, 6, 5, 7]), (len(ren_ts), 1))
+    ren_mod = ListRows(ren_ts, ren_mod_sl, np.ones(len(ren_ts), bool), np.zeros(len(ren_ts), bool))
+    m3b, info3b = tvfeed.merge_legend_with_tv(ren_mod, tv_lr, horses)
+    assert info3b["mode"] == "tv_replaces_corrupt_render"
+    assert 0.80 < info3b["agree"] < tvfeed.CORRUPT_AGREE_THR
+    assert len(m3b.tau) == len(tv_lr.tau)
+
     # Mask compliance: keep_fn filters TV bar rows cleanly
     masked_tv = tvfeed.tv_bar_to_list_rows(tv_bar, horses, keep_fn=lambda tau: tau < 15.0)
     assert len(masked_tv.tau) > 0 and (masked_tv.tau < 15.0).all()

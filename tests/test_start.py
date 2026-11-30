@@ -65,3 +65,13 @@ def test_lag_tries_the_teal_band_only_when_the_green_band_finds_no_opening(monke
     assert r["status"] == "late" and 48.5 <= r["onset"] <= 50.5
     monkeypatch.setattr(start, "door_grid", lambda path, nmax: np.stack([_grid(open_at=60), _grid(open_at=50)]))
     assert 58.5 <= start.lag("x.mp4", 69.0, "ST")["onset"] <= 60.5  # the green band's opening wins
+
+
+def test_onset_ignores_weak_noise_dip_so_teal_band_finds_real_opening(monkeypatch):
+    # A tiny 0.04 -> 0.025 dip in the green band must not block the shaded teal band's real door opening
+    weak = _grid(open_at=15, closed=0.04, opened=0.025)
+    real = _grid(open_at=45, closed=0.30, opened=0.13)
+    assert start.onset(weak, 0, 110) is None
+    monkeypatch.setattr(start, "door_grid", lambda path, nmax: np.stack([weak, real]))
+    r = start.lag("x.mp4", 46.25, "HV")
+    assert r["status"] == "synced" and r["lag_frames"] == 0.0 and 43.5 <= r["onset"] <= 46.0

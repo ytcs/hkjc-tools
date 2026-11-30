@@ -9,7 +9,7 @@ Extracts clean, cleanly-gated evidence from the TV broadcast replay (``data_cach
      (``tau < render_tau_min - 0.5``) and disc-era races (which have no render legend).
    - Over the overlap window on silk races, checks time-lagged pairwise agreement between the TV bar and the AVV
      legend: when they agree (normal races, where the TV bar is a ~1.6 s delayed copy of the AVV legend), keeps the
-     AVV legend alone to avoid double-counting; when they diverge sharply (corrupt AVV legend, ``max_A < 0.85``),
+     AVV legend alone to avoid double-counting; when they diverge sharply (corrupt AVV legend, ``max_A < 0.90``),
      discards the corrupt AVV legend in full and trusts the TV bar alone.
    - Respects ``Mask(legend=...)`` identically to the render legend so masked-legend evaluation stays leak-free.
 """
@@ -44,7 +44,7 @@ TV_STEP_S = 0.5  # 2 Hz sampling grid (matches core's CHUNK = 0.5 s effective sa
 # Measured lag of TV bar relative to true race time: TV bar lags AVV render by ~1.6 s + render LAG 0.3 s = 1.9 s
 TV_BAR_LAG = 1.9
 # Pairwise agreement threshold below which the AVV render legend is judged corrupt against the TV bar
-CORRUPT_AGREE_THR = 0.85
+CORRUPT_AGREE_THR = 0.90
 CORRUPT_MIN_ROWS = 10
 # Effective sample-rate factor for 2 Hz TV bar rows (vs LIST_RATE = 0.20 for 10 Hz render legend rows)
 TV_ROW_RATE = 1.0
