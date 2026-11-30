@@ -35,7 +35,7 @@ from .constants import (
     cholesky_banded,
 )
 from .evidence import Evidence, _repair_exclusivity, has_clash, segment_base
-from .orders import _f_order, _p_order, list_chains
+from .orders import _f_order, _p_order, list_chains, statement_weights
 from .state import Model, State, _band_add_obs, _band_matvec, _interp, _logdet, _quad_band
 
 def permutation_moves(ev: Evidence, lab):
@@ -179,8 +179,7 @@ class Refit:
         self.ys = ev.ch_s if s_shift is None else ev.ch_s + s_shift(ev.ch_s)
         self.ex_s = extra_s if extra_s is not None and len(extra_s.h) else None
         self.ex_l = extra_l if extra_l is not None and len(extra_l.h) else None
-        self.wt = (LIST_RATE * (1 - st.pf[St.row]) * np.where(St.unl, 1 - st.om[St.b, St.row], 1.0 - st.pw)
-                   if len(St.a) else np.zeros(0))
+        self.wt = statement_weights(St, st.pf, st.om, st.pw)
         self.order = np.argsort(ev.ch_seg, kind="stable")
         self.cb = np.r_[0, np.cumsum(np.bincount(ev.ch_seg, minlength=ev.n_seg))]
         self.memo, self.lmemo, self.ld0 = {}, {}, {}
@@ -537,7 +536,7 @@ class Refit:
                     if _it > 0:
                         d = m._stmt_delta(S)
                         _j, pf, om, pw = list_chains(m.Lr, St, _p_order(d, St.eps)[1], m.H, d)
-                    wt2 = LIST_RATE * (1 - pf[St.row]) * np.where(St.unl, 1 - om[St.b, St.row], 1.0 - pw)
+                    wt2 = statement_weights(St, pf, om, pw)
                     for h in hs:
                         cur[h] = self.horse(h, segs[h], S, wt2)
                         S[h] = cur[h][2]

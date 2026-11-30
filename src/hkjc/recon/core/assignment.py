@@ -92,7 +92,8 @@ def list_votes(model: Model, st: State | None, seg_lab):
     pws = np.zeros(L.slots.shape)
     St = model.St
     if st is not None and getattr(st, "pw", None) is not None and len(St.a):
-        adj = ~St.unl
+        ext = St.ext if St.ext is not None else np.zeros(len(St.a), bool)
+        adj = (~St.unl) & (~ext)
         for off in (0, 1):
             np.maximum.at(pws, (St.row[adj], St.slot[adj] + off), np.minimum(st.pw[adj], 0.80))
     part = (L.partner if L.partner is not None else np.zeros((H, H), bool)).any(1)

@@ -21,6 +21,10 @@ from .constants import (
     CUT_JUMP_LAT,
     CUT_JUMP_T,
     DET_RATE,
+    DUP_BOX_CONF,
+    DUP_BOX_IOU,
+    DUP_BOX_LAT,
+    DUP_BOX_S,
     DUP_LAT,
     DUP_MAX_OVL,
     DUP_S,
@@ -41,6 +45,7 @@ from .constants import (
     LINK_WEAK,
     P_DET_MAX,
     P_DET_MIN,
+    P_DUP,
     P_EDGE,
     P_GHOST,
     P_HORSE0,
@@ -53,6 +58,9 @@ from .constants import (
     SD_S_COMMON,
     TOUCH_PX,
     VIEW_PX,
+    WARP_V_MAX,
+    WARP_V_MIN,
+    WARP_WIN,
 )
 
 
@@ -148,18 +156,20 @@ def p_horse(rows, lat, trk_len, panel_h: float, silk: bool = True, s=None) -> np
     """Per detection (``rows``: [frame, cx, cy, w, h, conf] in panel px): P(the box is a horse). P_GHOST for a
     short-lived (tracklet < GHOST_TRACK) box in an overlay zone: legend icon band or the dark corner beside it below
     GHOST_CONF (silk render), the disclaimer band at glyph size, or the left edge far outside its frame's field; for
-    a short-lived duplicate box on the same frame within (0.8 m, 0.25 lat) of a longer/higher-confidence box (when
-    ``s`` is given); and for any box wholly inside the list band (silk render: a list icon; a horse there is hidden,
-    not boxed). P_EDGE for any other box overlapping an occluder band (``occluder_edge``); else P_HORSE0."""
+    a short-lived duplicate box on the same frame; and for any box wholly inside the list band (silk render: a list
+    icon; a horse there is hidden, not boxed). P_DUP for a longer-tracklet same-frame double-box that shares the same
+    physical spot or overlaps a higher-confidence box at high IoU and low confidence. P_EDGE for any other box
+    overlapping an occluder band (``occluder_edge``); else P_HORSE0."""
     from ..video import DISCLAIMER_ROWS
 
     rows = np.asarray(rows, float)
     lat = np.asarray(lat, float)
     tl = np.asarray(trk_len)
     zone = np.zeros(len(rows), bool)
+    dup = np.zeros(len(rows), bool)
     if len(rows):
-        cx, cy, cf = rows[:, 1], rows[:, 2], rows[:, 5]
-        size = np.maximum(rows[:, 3], rows[:, 4])
+        cx, cy, bw, bh, cf = rows[:, 1], rows[:, 2], rows[:, 3], rows[:, 4], rows[:, 5]
+        size = np.maximum(bw, bh)
         _u, inv = np.unique(rows[:, 0].astype(int), return_inverse=True)
         med = np.bincount(inv, lat) / np.bincount(inv)
         zone |= (cx < GHOST_EDGE_X) & (lat - med[inv] > GHOST_EDGE_LAT)
@@ -173,6 +183,8 @@ def p_horse(rows, lat, trk_len, panel_h: float, silk: bool = True, s=None) -> np
             fr = rows[:, 0].astype(int)
             o = np.argsort(fr, kind="stable")
             splits = np.r_[0, np.flatnonzero(np.diff(fr[o])) + 1, len(o)]
+            x0, y0, x1, y1 = cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh
+            area = np.maximum(bw * bh, 1e-6)
             for i0, i1 in zip(splits[:-1], splits[1:]):
                 if i1 - i0 < 2:
                     continue
@@ -181,17 +193,57 @@ def p_horse(rows, lat, trk_len, panel_h: float, silk: bool = True, s=None) -> np
                     a = int(idx[p])
                     for q in range(p + 1, len(idx)):
                         b = int(idx[q])
-                        if abs(sa[a] - sa[b]) < 0.8 and abs(lat[a] - lat[b]) < 0.25:
-                            if (tl[a], cf[a]) < (tl[b], cf[b]):
-                                if tl[a] < GHOST_TRACK:
-                                    zone[a] = True
-                            elif tl[b] < GHOST_TRACK:
-                                zone[b] = True
+                        same_spot = abs(sa[a] - sa[b]) < DUP_BOX_S and abs(lat[a] - lat[b]) < DUP_BOX_LAT
+                        if not same_spot:
+                            iw = min(x1[a], x1[b]) - max(x0[a], x0[b])
+                            ih = min(y1[a], y1[b]) - max(y0[a], y0[b])
+                            if iw <= 0.0 or ih <= 0.0:
+                                continue
+                            inter = iw * ih
+                            iou = inter / (area[a] + area[b] - inter)
+                            if iou < DUP_BOX_IOU or min(cf[a], cf[b]) >= DUP_BOX_CONF:
+                                continue
+                        # Pick loser: short tracklet loses to long; otherwise lower YOLO confidence loses
+                        if (tl[a] < GHOST_TRACK) != (tl[b] < GHOST_TRACK):
+                            loser = a if tl[a] < GHOST_TRACK else b
+                        else:
+                            loser = a if (cf[a], tl[a]) < (cf[b], tl[b]) else b
+                        if tl[loser] < GHOST_TRACK:
+                            zone[loser] = True
+                        else:
+                            dup[loser] = True
     zone &= tl < GHOST_TRACK
     if silk and len(rows):  # a box wholly inside the list band is one of its icons: a horse there is hidden
         zone |= rows[:, 2] - rows[:, 4] / 2 >= legend_top(rows[:, 2], panel_h) + 4
     over, _near = occluder_edge(rows, panel_h, silk) if len(rows) else (zone, zone)
-    return np.where(zone, P_GHOST, np.where(over, P_EDGE, P_HORSE0))
+    return np.where(zone, P_GHOST, np.where(dup, P_DUP, np.where(over, P_EDGE, P_HORSE0)))
+
+
+def warp_in_mask(t, s, members) -> np.ndarray:
+    """Per detection: True for unphysical render turn-on sprite warp-in frames (e.g. 40-66 m/s fly-in during the
+    first WARP_WIN seconds of the render)."""
+    t = np.asarray(t, float)
+    s = np.asarray(s, float)
+    bad = np.zeros(len(t), bool)
+    if not len(t):
+        return bad
+    t_cut = float(t.min()) + WARP_WIN
+    for mem in members:
+        m = np.asarray(mem, int)
+        if len(m) < 2:
+            continue
+        m = m[np.argsort(t[m])]
+        if t[m[0]] > t_cut:
+            continue
+        dt = np.diff(t[m])
+        ds = np.diff(s[m])
+        ok = (dt >= 0.03) & (dt <= 0.35) & (t[m[:-1]] <= t_cut)
+        v = np.where(ok, ds / np.where(ok, dt, 1.0), 16.5)
+        jumps = np.flatnonzero(ok & ((v > WARP_V_MAX) | (v < WARP_V_MIN)))
+        if len(jumps):
+            # Drop the leading warp-in prefix up to and including the last unphysical step in the turn-on window
+            bad[m[: int(jumps[-1]) + 1]] = True
+    return bad
 
 
 def camera_transitions(pose, frames) -> np.ndarray:
@@ -467,6 +519,11 @@ def build_evidence(horses, T, members, pose, panel_h, silk_style, nums=None, sil
     for m in members:
         trk_len[np.asarray(m, int)] = len(m)
     ph = p_horse(rows, lat, trk_len, panel_h, silk_style, s=s)
+    warp = warp_in_mask(t, s, members)
+    if warp.any():
+        ph = np.where(warp, P_GHOST, ph)
+        members = [np.asarray(m, int)[~warp[np.asarray(m, int)]] for m in members]
+        members = [m for m in members if len(m)]
     camf = camera_transitions(pose, np.unique(fr))
     _over, near = occluder_edge(rows, panel_h, silk_style)
     seg, links = segments(t, s, lat, fr, members, camf, near)

@@ -1461,6 +1461,15 @@ class RaceRun:
                 ok = part & np.isfinite(c)
                 if ok.any():
                     out.append(fusion.Obs(c[ok], D - b[ok], None, sd, 1.0, "official", horse=int(h), tid=tid + int(h)))
+        spts, scum = self.info.official_subsplits()
+        if spts:
+            sb = np.asarray(spts, float)
+            for h, c in scum.items():
+                c = np.asarray(c, float)
+                ok = np.isfinite(c)
+                if ok.any():
+                    out.append(fusion.Obs(c[ok], D - sb[ok], None, self.OFFICIAL_INTERIOR_SD, 1.0, "official",
+                                          horse=int(h), tid=32_000 + int(h)))
         return out
 
     # official finish times are photo-finish, published to 0.01 s (~0.1 m at race speed): near-hard in the final
@@ -1578,6 +1587,41 @@ class RaceRun:
                         protocol=pickle.HIGHEST_PROTOCOL)
         self.log(f"   fuse_video: {len(paths)}/{self.info.n} horses")
 
+    def _tv_cross_feed(self, ren_lr, horses, t_end: float):
+        """Non-redundant cross-feed TV broadcast evidence: running-order bar (pre-render start, disc races, and
+        corrupt-AVV-legend replacement) plus shot-pooled high-confidence side-on pairwise order facts."""
+        from . import tvfeed
+
+        cache_p = self.p("tvfeed.npz")
+        if cache_p.exists():
+            tv_bar = np.load(cache_p)["bar"]
+        else:
+            full_p = Path("data_cache/video") / f"full_{self.info.date}_{self.info.race_no:02d}.mp4"
+            lag_s = 0.0
+            if self.p("start.npz").exists():
+                st_z = np.load(self.p("start.npz"))
+                if "lag_frames" in st_z and np.isfinite(float(st_z["lag_frames"])):
+                    lag_s = float(st_z["lag_frames"]) / FPS
+            res_tv = tvfeed.extract_tv_bar(full_p, lag_s, t_end, horses)
+            tv_bar = res_tv["bar"]
+            if full_p.exists():
+                with self.out("tvfeed.npz") as fp:
+                    np.savez(fp, v0=res_tv["v0"], bar=tv_bar)
+
+        keep_fn = None if self.mask.legend is None else (lambda tau: ~self.mask.legend_withheld(tau))
+        tv_lr = tvfeed.tv_bar_to_list_rows(tv_bar, horses, keep_fn=keep_fn)
+        merged_lr, info = tvfeed.merge_legend_with_tv(ren_lr, tv_lr, horses)
+        ext = tvfeed.load_tv_sideon_orders(self.info.key, horses)
+        if len(ext["tau"]):
+            m_t = (ext["tau"] >= 2.0) & (ext["tau"] <= t_end)
+            ext = {k: v[m_t] for k, v in ext.items()}
+        if info["tv_used"] or len(ext["tau"]):
+            self.log(
+                f"   tvfeed: bar={info['mode']} (tv_rows={info['tv_used']}, agree={info['agree']}), "
+                f"side_on_orders={len(ext['tau'])}"
+            )
+        return merged_lr, ext
+
     def _core_product(self, product, start=(), extra=(), s_shift=None, t_end=None, exclude=None):
         """One product of the core: evidence, list, grid, model; a solve without the finish camera, the camera's
         crossings from that state, then the solve with them (the first solve's labels a candidate start). When every
@@ -1598,15 +1642,18 @@ class RaceRun:
         o = np.argsort(fr, kind="stable")
         tick = lambda f: np.interp(np.asarray(f, float), fr[o].astype(float), t[o])  # noqa: E731
         Lr = core.list_rows(self.legend_rows(), tick, horses)
+        Lr, ext_orders = self._tv_cross_feed(Lr, horses, float(t.max()))
         ts = [float(t.min()), float(t.max())]
         if len(Lr.tau):
             ts += [float(Lr.tau.min())]
+        if len(ext_orders["tau"]):
+            ts += [float(ext_orders["tau"].min()), float(ext_orders["tau"].max())]
         ex_s, ex_l = self._core_obs(extra, col)
         if len(ex_s.t):
             ts += [float(ex_s.t.min()), float(ex_s.t.max())]
         t0, t1 = min(ts), max(ts) if t_end is None else max(max(ts), t_end)
         tg = np.arange(t0, t1 + fusion.DT / 2, fusion.DT)
-        model = core.Model(ev, Lr, tg, self.info.width)
+        model = core.Model(ev, Lr, tg, self.info.width, ext_orders=ext_orders)
         start = tuple(x for x in start if len(x) == ev.n_seg)  # a start from other segments cannot be compared
 
         shared_state = {}
@@ -1618,7 +1665,7 @@ class RaceRun:
 
             ev_c = copy.copy(ev)
             ev_c.ch_scat = core.mean_scatter(ev)
-            model_c = core.Model(ev_c, Lr, tg, self.info.width)
+            model_c = core.Model(ev_c, Lr, tg, self.info.width, ext_orders=ext_orders)
             quiet = lambda *a, **k: None  # noqa: E731
             return (core.solve(model_c, log=quiet, polish=False, final=False, shared_state=shared_state, **kw).seg_lab,)
 

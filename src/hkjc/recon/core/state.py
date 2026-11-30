@@ -10,25 +10,27 @@ import numpy as np
 from .constants import (
     A_SD_L,
     A_SD_S,
+    A_SD_SETTLE,
     A_SD_START,
     DT,
     EM_ROUNDS,
     L_MIN,
-    LIST_RATE,
     PF0_FROZEN,
     S0_SD,
     S_NEWTON_IT,
     SD_EVERY,
+    T_LAUNCH,
     T_START,
     V0,
     V0_SD,
+    V0_START_SD,
     VL_SD,
     _add_cpu,
     cho_solve_banded,
     cholesky_banded,
 )
 from .evidence import Evidence, Obs, chunk_obs, in_view, label_terms, miss_terms
-from .orders import ListRows, _p_order, list_chains, statements
+from .orders import ListRows, _p_order, list_chains, statement_weights, statements
 
 def _interp(tg, t):
     x = (np.asarray(t, float) - tg[0]) / DT
@@ -145,11 +147,11 @@ PART_CPU: dict = {}  # CPU s by part of the state step and the unaries, accumula
 class Model:
     """The objective's state step for one race: grid, priors, list statements."""
 
-    def __init__(self, ev: Evidence, L: ListRows, tg, width, s_ref=None):
+    def __init__(self, ev: Evidence, L: ListRows, tg, width, s_ref=None, ext_orders=None):
         self.ev, self.Lr, self.tg = ev, L, tg
         self.H, self.n = len(ev.horses), len(tg)
         self.width = width
-        self.St = statements(L, self.H)
+        self.St = statements(L, self.H, ext_orders=ext_orders)
         # the start solve's P(frozen) per row, before any path exists: a near-cloth read held (contract.legend_frozen,
         # from the list alone) is likely frozen; the state step's frozen chain replaces it
         self.pf0 = np.zeros(len(L.tau))
@@ -158,12 +160,14 @@ class Model:
 
             nums = np.where(L.slots >= 0, np.asarray(ev.horses)[np.maximum(L.slots, 0)], 0)
             self.pf0 = np.where(legend_frozen(nums, L.tau, self.H)[0], PF0_FROZEN, 0.0)
-        a_s = np.where(tg[1:-1] < T_START, A_SD_START, A_SD_S)
+        a_s = np.where(tg[1:-1] < T_LAUNCH, A_SD_START, np.where(tg[1:-1] < T_START, A_SD_SETTLE, A_SD_S))
         self.phys_s = _physics(self.n, a_s)
         self.phys_l = _physics(self.n, np.full(self.n - 2, A_SD_L), VL_SD)
         m0 = 0.0 if s_ref is None else float(s_ref)
-        v0 = 0.0 if tg[0] < 0.5 else V0
-        self.pri_s = _start_prior(self.n, m0 if tg[0] < 0.5 else V0 * tg[0], 1.0 if tg[0] < 0.5 else S0_SD, v0, V0_SD)
+        at_gate = tg[0] < 0.5
+        v0 = 0.0 if at_gate else V0
+        v0_sd = V0_START_SD if at_gate else V0_SD
+        self.pri_s = _start_prior(self.n, m0 if at_gate else V0 * tg[0], 1.0 if at_gate else S0_SD, v0, v0_sd)
         self.pri_l = _start_prior(self.n, 0.5 * width, width, 0.0, VL_SD)
         self.ld_prior_s = _logdet(self.phys_s + self.pri_s[0])[0]
         self.ld_prior_l = _logdet(self.phys_l + self.pri_l[0])[0]
@@ -251,15 +255,15 @@ class Model:
                                   Hb.size).reshape(Hb.shape)
             return Hb
 
-        wt = LIST_RATE * (1.0 - self.pf0[St.row]) if m_st else np.ones(0)
         pf = np.zeros(len(self.Lr.tau))
         om = np.zeros((H, len(self.Lr.tau)))
         pw = np.zeros(m_st)
+        wt = statement_weights(St, self.pf0, om, pw) if m_st else np.ones(0)
         for em_it in range(EM_ROUNDS if m_st else 1):
             if m_st and (em_it > 0 or X0 is not None):
                 dl = delta(x)
                 _J, pf, om, pw = list_chains(self.Lr, St, _p_order(dl, St.eps)[1], H, dl)
-                wt_new = LIST_RATE * (1 - pf[St.row]) * np.where(St.unl, 1 - om[St.b, St.row], 1.0 - pw)
+                wt_new = statement_weights(St, pf, om, pw)
                 tc = _add_cpu("state: EM (fault chains)", tc)
                 if em_it > 1 and np.abs(wt_new - wt).max() < 1e-3:
                     break
@@ -306,7 +310,7 @@ class Model:
             dl = delta(x)
             _p, f, _g, hd = _p_order(dl, St.eps)
             J_list, pf, om, pw = list_chains(self.Lr, St, f, H, dl)
-            wt = LIST_RATE * (1 - pf[St.row]) * np.where(St.unl, 1 - om[St.b, St.row], 1.0 - pw)
+            wt = statement_weights(St, pf, om, pw)
         ld = _logdet(hess(0.5 * wt * hd))[0]
         J_s = float(x @ _band_matvec(A0, x)) - 2.0 * float(r0 @ x) + self._const_s(obs) + ld - H * self.ld_prior_s
         # per-horse marginal bands: own physics, prior, observations + the order factors' curvature on its nodes
@@ -338,10 +342,12 @@ class Model:
         c = float((obs.y**2 / obs.sd**2).sum()) if len(obs.h) else 0.0
         _ab, r = self.pri_s
         m0 = r[0] * 0  # the start prior's constant, per horse
-        sd0 = 1.0 if self.tg[0] < 0.5 else S0_SD
-        mm = 0.0 if self.tg[0] < 0.5 else V0 * self.tg[0]
-        v0 = 0.0 if self.tg[0] < 0.5 else V0
-        return c + self.H * ((mm / sd0) ** 2 + (v0 / V0_SD) ** 2) + m0
+        at_gate = self.tg[0] < 0.5
+        sd0 = 1.0 if at_gate else S0_SD
+        mm = 0.0 if at_gate else V0 * self.tg[0]
+        v0 = 0.0 if at_gate else V0
+        v0_sd = V0_START_SD if at_gate else V0_SD
+        return c + self.H * ((mm / sd0) ** 2 + (v0 / v0_sd) ** 2) + m0
 
     def lat_one(self, t, y, sd):
         """One horse's lateral smoother (box-bounded) on its observations: -> (mode, J term, band)."""

@@ -288,10 +288,10 @@ def _cnn_openvino(head, threads):
     import openvino as ov
     import torch
 
-    key = int(threads)
+    ir_xml = MODEL_DIR / f"resnet18_{_md5(MODEL_DIR / 'resnet18.pth')[:8]}_b{BATCH}.xml"
+    key = (str(ir_xml), int(threads))
     net = _OV_CACHE.get(key)
     if net is None:
-        ir_xml = MODEL_DIR / f"resnet18_{_md5(MODEL_DIR / 'resnet18.pth')[:8]}_b{BATCH}.xml"
         om = ir_model(head, ir_xml, torch.zeros(BATCH, 3, 96, 96))
         net = ov.Core().compile_model(om, "CPU", {"INFERENCE_PRECISION_HINT": "f32",
                                                   "INFERENCE_NUM_THREADS": str(threads), "ENABLE_CPU_PINNING": False})
