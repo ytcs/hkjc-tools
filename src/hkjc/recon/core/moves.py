@@ -35,8 +35,8 @@ from .constants import (
     cholesky_banded,
 )
 from .evidence import Evidence, _repair_exclusivity, has_clash, segment_base
-from .orders import _f_order, _p_order, list_chains, statement_weights
-from .state import Model, State, _band_add_obs, _band_matvec, _interp, _logdet, _quad_band
+from .orders import _f_order, list_chains, statement_weights
+from .state import Model, State, _band_add_obs, _interp, _logdet
 
 def _seg_bounds(ev: Evidence):
     lo = np.full(ev.n_seg, np.inf)
@@ -292,51 +292,24 @@ class Refit:
         if self.ex_s is not None:
             e = self.ex_s.h == h
             t, y, sd = np.r_[t, self.ex_s.t[e]], np.r_[y, self.ex_s.y[e]], np.r_[sd, self.ex_s.sd[e]]
-        ab = m.phys_s + m.pri_s[0]
-        r = m.pri_s[1].copy()
-        _band_add_obs(ab, r, tg, t, y, sd)
-        cst = float(((y / sd) ** 2).sum())
         q, sg, oth = self.stq[h]
         k, w = m.st_k[q], m.st_w[q]
         xo = S_ctx[oth, k] * (1 - w) + S_ctx[oth, k + 1] * w
         wt, eps = (self.wt if wt_all is None else wt_all)[q], St.eps[q]
-        n = m.n
+        x0 = st.S[h] if S is None else S[h]
+        n_it = NEWTON_IT if S is None else SWEEP_IT
+        from .. import nbk
+        from .constants import SIG_AB
 
-        def obj_at(x):
-            quad = _quad_band(ab, x) - 2.0 * float(r @ x) + cst
-            d = sg * (x[k] * (1 - w) + x[k + 1] * w - xo)
-            return quad + float((wt * _f_order(d, eps)).sum()), quad, d
-
-        x = (st.S[h] if S is None else S[h]).copy()
-        obj, quad, d = obj_at(x)
-        Hb = ab
-        for _ in range(NEWTON_IT if S is None else SWEEP_IT):
-            _p, _f, gd, hd = _p_order(d, eps)
-            g = 2.0 * (_band_matvec(ab, x) - r)
-            g += np.bincount(k, wt * gd * sg * (1 - w), n) + np.bincount(k + 1, wt * gd * sg * w, n)
-            cw = 0.5 * wt * hd
-            Hb = ab.copy()
-            Hb[0] += np.bincount(k, cw * (1 - w) ** 2, n) + np.bincount(k + 1, cw * w * w, n)
-            Hb[1] += np.bincount(k, cw * w * (1 - w), n)
-            step = cho_solve_banded((cholesky_banded(Hb, lower=True), True), -0.5 * g)
-            if float(-g @ step) < 1e-6:
-                break
-            lam, done = 1.0, False
-            while lam > 1e-4:
-                o2, q2, d2 = obj_at(x + lam * step)
-                if o2 <= obj:
-                    done = True
-                    break
-                lam *= 0.5
-            if not done:
-                break
-            x, gain = x + lam * step, obj - o2
-            obj, quad, d = o2, q2, d2
-            if gain < 1e-4:
-                break
-        J_q = quad + _logdet(Hb)[0]
+        J_q, x = nbk.horse_newton(
+            m.phys_s + m.pri_s[0], m.pri_s[1], float(tg[0]), float(tg[1] - tg[0]),
+            np.ascontiguousarray(t, float), np.ascontiguousarray(y, float), np.ascontiguousarray(sd, float),
+            np.ascontiguousarray(x0, float), np.ascontiguousarray(k, np.int64), np.ascontiguousarray(w, float),
+            np.ascontiguousarray(sg, float), np.ascontiguousarray(xo, float), np.ascontiguousarray(wt, float),
+            np.ascontiguousarray(eps, float), float(SIG_AB), int(n_it),
+        )
         xl, J_l = self.lat(h, segs)
-        out = (J_q, J_l, x, xl)
+        out = (float(J_q), J_l, x, xl)
         if S is None and wt_all is None:
             if len(self.memo) > 4000:
                 self.memo.clear()

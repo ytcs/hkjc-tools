@@ -190,3 +190,83 @@ def test_start_cell_means_matches_array_split():
         got = start._cell_means(m, rs, cs)
         ref = np.array([[b.mean() for b in np.array_split(r, start.NC, axis=1)] for r in np.array_split(m, start.NR, axis=0)])
         assert np.allclose(got, ref, rtol=1e-6, atol=1e-7)
+
+
+def test_horse_newton_matches_scipy_reference_and_is_duplicate_matches_int16():
+    from scipy.linalg import cho_solve_banded, cholesky_banded
+
+    from hkjc.recon import core, nbk, video
+    from hkjc.recon.core.orders import _f_order, _p_order
+    from hkjc.recon.core.state import _band_add_obs, _band_matvec, _logdet, _quad_band
+
+    rng = np.random.default_rng(11)
+    n = 40
+    tg = np.arange(0.0, n * 0.1, 0.1)
+    ab_base = np.zeros((3, n))
+    ab_base[0] = 3.0 + rng.uniform(0.1, 1.0, n)
+    ab_base[1, :-1] = rng.uniform(-0.5, 0.5, n - 1)
+    ab_base[2, :-2] = rng.uniform(-0.2, 0.2, n - 2)
+    r_base = rng.normal(0.0, 2.0, n)
+    t_obs = rng.uniform(0.2, 3.6, 15)
+    y_obs = 100.0 + 16.0 * t_obs + rng.normal(0.0, 0.4, 15)
+    sd_obs = rng.uniform(0.3, 1.5, 15)
+    x0 = 100.0 + 16.0 * tg
+    m = 30
+    k = rng.integers(0, n - 1, m)
+    w = rng.uniform(0.0, 1.0, m)
+    sg = rng.choice([-1.0, 1.0], m)
+    xo = 100.0 + 16.0 * (tg[k] + 0.1 * w) + rng.normal(0.0, 3.0, m)
+    wt = rng.uniform(0.1, 1.0, m)
+    eps = np.full(m, core.EPS_LIST)
+
+    # Reference Python/SciPy Newton loop
+    ab = ab_base.copy()
+    r = r_base.copy()
+    _band_add_obs(ab, r, tg, t_obs, y_obs, sd_obs)
+    cst = float(((y_obs / sd_obs) ** 2).sum())
+
+    def obj_at(x):
+        quad = _quad_band(ab, x) - 2.0 * float(r @ x) + cst
+        d = sg * (x[k] * (1 - w) + x[k + 1] * w - xo)
+        return quad + float((wt * _f_order(d, eps)).sum()), quad, d
+
+    x = x0.copy()
+    obj, quad, d = obj_at(x)
+    Hb = ab
+    for _ in range(core.NEWTON_IT):
+        _p, _f, gd, hd = _p_order(d, eps)
+        g = 2.0 * (_band_matvec(ab, x) - r)
+        g += np.bincount(k, wt * gd * sg * (1 - w), n) + np.bincount(k + 1, wt * gd * sg * w, n)
+        cw = 0.5 * wt * hd
+        Hb = ab.copy()
+        Hb[0] += np.bincount(k, cw * (1 - w) ** 2, n) + np.bincount(k + 1, cw * w * w, n)
+        Hb[1] += np.bincount(k, cw * w * (1 - w), n)
+        step = cho_solve_banded((cholesky_banded(Hb, lower=True), True), -0.5 * g)
+        if float(-g @ step) < 1e-6:
+            break
+        lam, done = 1.0, False
+        while lam > 1e-4:
+            o2, q2, d2 = obj_at(x + lam * step)
+            if o2 <= obj:
+                done = True
+                break
+            lam *= 0.5
+        if not done:
+            break
+        x, gain = x + lam * step, obj - o2
+        obj, quad, d = o2, q2, d2
+        if gain < 1e-4:
+            break
+    J_ref = quad + _logdet(Hb)[0]
+
+    J_got, x_got = nbk.horse_newton(
+        ab_base, r_base, float(tg[0]), 0.1, t_obs, y_obs, sd_obs, x0,
+        k.astype(np.int64), w, sg, xo, wt, eps, float(core.SIG_AB), int(core.NEWTON_IT),
+    )
+    assert np.isclose(J_got, J_ref, rtol=1e-11, atol=1e-10)
+    assert np.allclose(x_got, x, rtol=1e-11, atol=1e-10)
+
+    a = rng.integers(0, 256, (100, 120, 3), np.uint8)
+    b = np.clip(a.astype(np.int16) + rng.integers(-2, 3, a.shape), 0, 255).astype(np.uint8)
+    ref_dup = float(np.abs(a[::4, ::4].astype(np.int16) - b[::4, ::4]).mean()) < 3.0
+    assert video.is_duplicate(a, b, tol=3.0) == ref_dup

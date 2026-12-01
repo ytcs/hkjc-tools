@@ -36,7 +36,7 @@ def line_x(img):
 RING_MIN = 0.40  # white fraction of the ring around a digit; higher loses small far-side cloths
 
 
-def _white_cloths(img, y_min, hsv=None):
+def _white_cloths(img, y_min, hsv=None, disclaimer_y=200):
     """Candidate boxes of DARK DIGITS ON WHITE saddlecloths (Sha Tin side-on finish camera; HV's
     overhead camera shows yellow digits on dark cloth): dark components of digit size whose
     surrounding ring is mostly white, grouped side by side for two-digit numbers (the whole white
@@ -51,7 +51,7 @@ def _white_cloths(img, y_min, hsv=None):
     # closed cloth, not white, v < 150 (0/1)
     dark = cv2.bitwise_and(cv2.bitwise_and(wc, cv2.inRange(hsv, (0, 0, 0), (255, 255, 149))), cv2.bitwise_not(w255))
     dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    dark[: max(y_min, 200)] = 0  # the disclaimer overlay band
+    dark[: max(y_min, disclaimer_y)] = 0  # the disclaimer overlay band
     n, _lab, st, _cen = cv2.connectedComponentsWithStats(dark)
     H, W = hsv.shape[:2]
     digs = []
@@ -86,17 +86,28 @@ def cloth_reads(img, *, y_min=150, n_field=14, x_center=None, x_half=700, white=
     overhead finish camera) and dark digits on white cloth (Sha Tin side-on finish camera)."""
     import cv2
 
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    H, W = img.shape[:2]
+    # Crop to the active band (with margin for the 15x15 morph kernels and max box width) before HSV/morphology
+    y_lo = max(0, y_min - 16)
+    x_lo = max(0, int(x_center - x_half - 100)) if x_center is not None else 0
+    x_hi = min(W, int(x_center + x_half + 100)) if x_center is not None else W
+    sub = img[y_lo:, x_lo:x_hi]
+    y_min_sub = max(0, y_min - y_lo)
+
+    hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
     yel = cv2.inRange(hsv, (19, 111, 141), (39, 255, 255)) & 1  # 18 < h < 40, s > 110, v > 140
     yel &= cv2.dilate(cv2.inRange(hsv, (0, 0, 0), (255, 255, 89)) & 1, np.ones((15, 15), np.uint8))  # v < 90
-    yel[:y_min] = 0
+    yel[:y_min_sub] = 0
     yel = cv2.dilate(yel, np.ones((5, 9), np.uint8))  # join the digits of "11"
     n, _lab, st, _cen = cv2.connectedComponentsWithStats(yel)
     c = st[1:]
     keep = (c[:, 3] >= 12) & (c[:, 3] <= 70) & (c[:, 2] >= 8) & (c[:, 2] <= 90) & (c[:, 4] > 60)
-    boxes = [(x, y, w, hh) for x, y, w, hh, _a in c[keep]]
+    boxes = [(x + x_lo, y + y_lo, w, hh) for x, y, w, hh, _a in c[keep]]
     if white:  # Sha Tin side-on camera; HV's overhead camera has yellow-on-dark cloths only
-        boxes += _white_cloths(img, y_min, hsv)
+        boxes += [
+            (x + x_lo, y + y_lo, w, hh)
+            for x, y, w, hh in _white_cloths(sub, y_min_sub, hsv, disclaimer_y=max(0, 200 - y_lo))
+        ]
     if (
         x_center is not None
     ):  # only cloths near the line matter for crossings/gaps (OCR is the cost)
@@ -135,7 +146,7 @@ def _scale_detector(dev, half_res):
             os.rename(p, ov_dir)
         val = (YOLO(ov_dir, task="detect"), dict(imgsz=(544, 960), device=dev))
     else:
-        val = (YOLO(COCO_WEIGHTS), dict(imgsz=960))
+        val = (YOLO(COCO_WEIGHTS), dict(imgsz=960, device=dev if dev != "cpu" else None))
     _SCALE_MODEL = (key, val)
     return val
 
@@ -145,31 +156,37 @@ def horse_scale(frames_imgs, line_x):
     (COCO 'horse') of known nose-to-tail length. Median over frames; None if too few."""
     import os
 
-    if not os.path.exists(COCO_WEIGHTS):
+    if not os.path.exists(COCO_WEIGHTS) or not frames_imgs:
         return None
     dev = os.environ.get("HKJC_DEVICE", "cpu")
     half_res = bool(frames_imgs and frames_imgs[0].shape[:2] == (540, 960))
     m, kw = _scale_detector(dev, half_res)
     w = []
-    for img in frames_imgs:
-        W = img.shape[1]
-        r = m.predict(img, conf=0.4, classes=[17], verbose=False, **kw)[0]
-        b = r.boxes.xyxy.cpu().numpy()
-        for i, (x0, y0, x1, y1) in enumerate(b):
-            others = np.delete(b, i, axis=0)
-            ov = (
-                ((np.minimum(x1, others[:, 2]) - np.maximum(x0, others[:, 0])) > 0)
-                & ((np.minimum(y1, others[:, 3]) - np.maximum(y0, others[:, 1])) > 0)
-                if len(others)
-                else []
-            )
-            if (
-                (len(others) == 0 or not np.any(ov))
-                and abs((x0 + x1) / 2 - line_x) < 500
-                and x0 > 5
-                and x1 < W - 5
-            ):
-                w.append(x1 - x0)
+    # Batch on CUDA (identical boxes, far fewer kernel launches); single-frame on OpenVINO fixed-batch exports
+    batch_sz = 16 if dev.startswith("cuda") else 1
+    for a in range(0, len(frames_imgs), batch_sz):
+        chunk = frames_imgs[a : a + batch_sz]
+        preds = m.predict(chunk, conf=0.4, classes=[17], verbose=False, **kw) if batch_sz > 1 else [
+            m.predict(chunk[0], conf=0.4, classes=[17], verbose=False, **kw)[0]
+        ]
+        for img, r in zip(chunk, preds):
+            W = img.shape[1]
+            b = r.boxes.xyxy.cpu().numpy()
+            for i, (x0, y0, x1, y1) in enumerate(b):
+                others = np.delete(b, i, axis=0)
+                ov = (
+                    ((np.minimum(x1, others[:, 2]) - np.maximum(x0, others[:, 0])) > 0)
+                    & ((np.minimum(y1, others[:, 3]) - np.maximum(y0, others[:, 1])) > 0)
+                    if len(others)
+                    else []
+                )
+                if (
+                    (len(others) == 0 or not np.any(ov))
+                    and abs((x0 + x1) / 2 - line_x) < 500
+                    and x0 > 5
+                    and x1 < W - 5
+                ):
+                    w.append(x1 - x0)
     return (float(np.median(w)) / HORSE_LEN_M, len(w)) if len(w) >= 5 else None
 
 
@@ -180,6 +197,7 @@ def scan(path, *, start_s=100.0, stop_s=160.0, fps=25.0, n_field=14, min_run=40,
     import math
 
     import av
+    import cv2
 
     from .video import decode_from
 
@@ -193,8 +211,8 @@ def scan(path, *, start_s=100.0, stop_s=160.0, fps=25.0, n_field=14, min_run=40,
             if i > stop_s * fps:
                 break
             img = fr.to_ndarray(format="bgr24")
-            small = img[::4, ::4]
-            if prev is not None and cur is not None and float(np.abs(small.astype(np.int16) - prev).mean()) < 1.0:
+            small = np.ascontiguousarray(img[::4, ::4])
+            if prev is not None and cur is not None and float(cv2.absdiff(small, prev).mean()) < 1.0:
                 continue  # slow-motion repeat: identical frame keeps the same finish line
             lx = line_x(img)
             if lx is None or (cur is not None and abs(lx - cur["x0"]) > 6):

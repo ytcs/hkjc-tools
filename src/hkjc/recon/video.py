@@ -263,7 +263,9 @@ def layout(path, n_runners: int, fracs=tuple(np.linspace(0.2, 0.85, 12))):
 
 def is_duplicate(a, b, tol: float = 3.0) -> bool:
     """Same render tick? (decoded duplicates differ only by codec noise, mean |diff| << 1)."""
-    return float(np.abs(a[::4, ::4].astype(np.int16) - b[::4, ::4]).mean()) < tol
+    import cv2
+
+    return float(cv2.absdiff(a[::4, ::4], b[::4, ::4]).mean()) < tol
 
 
 def _residue_vote(idx):
@@ -473,8 +475,9 @@ def iter_unique_render(
     """Yield ``(frame_idx, panel[, full])`` for render-active frames whose panel CHANGED vs the
     previous yielded one (the 10 Hz de-dup). ``box`` is ``frame_box`` of the first frame if None."""
     import av
+    import cv2
 
-    prev = None
+    prev_sub = None
     seen = False  # the strict render test has passed: the legend-strip fallback may fill holes
     with av.open(str(path)) as c:
         c.streams.video[0].thread_type = "AUTO"  # frame-threaded decode: same pixels, ~3x faster
@@ -484,17 +487,28 @@ def iter_unique_render(
             if stop is not None and i >= stop:
                 break
             img = fr.to_ndarray(format="bgr24")
+            # Fast path: when already in an active render, an exact codec duplicate (< 1.0 mean |diff|
+            # on the cropped panel) is the same render tick, so skip render_active (~60% of render frames).
+            if prev_sub is not None and box is not None:
+                p = box.crop(img)
+                p_sub = np.ascontiguousarray(p[::4, ::4])
+                if float(cv2.absdiff(p_sub, prev_sub).mean()) < 1.0:
+                    continue
+            else:
+                p = p_sub = None
             active = render_active(img[:, img.shape[1] // 2 :], relaxed=seen, style=style)
             seen = seen or active
             if not active:
-                prev = None
+                prev_sub = None
                 continue
             if box is None:
                 box = frame_box(img, layout_box)
-            p = box.crop(img)
-            if prev is not None and is_duplicate(p, prev):
+            if p is None:
+                p = box.crop(img)
+                p_sub = np.ascontiguousarray(p[::4, ::4])
+            if prev_sub is not None and float(cv2.absdiff(p_sub, prev_sub).mean()) < 3.0:
                 continue
-            prev = p
+            prev_sub = p_sub
             yield (i, p, img) if keep_full else (i, p)
 
 
@@ -572,11 +586,15 @@ class FrameCache:
         idx, bufs, clocks, pos = ([idx[k] for k in keep], [bufs[k] for k in keep], [clocks[k] for k in keep],
                                   [pos[k] for k in keep])
         if shape is not None:
-            src = np.memmap(stream, dtype=np.uint8, mode="r", shape=(stream.stat().st_size // int(np.prod(shape)),) + shape)
-            with atomic(root / "frames_raw.u8") as tmp, open(tmp, "wb") as fo:
-                for k in pos:
-                    fo.write(src[k].tobytes())
-            del src
+            n_stream = stream.stat().st_size // int(np.prod(shape))
+            if pos == list(range(n_stream)):
+                stream.replace(root / "frames_raw.u8")
+            else:
+                src = np.memmap(stream, dtype=np.uint8, mode="r", shape=(n_stream,) + shape)
+                with atomic(root / "frames_raw.u8") as tmp, open(tmp, "wb") as fo:
+                    for k in pos:
+                        fo.write(src[k].tobytes())
+                del src
         else:
             with atomic(root / "frames_raw.u8") as tmp:
                 open(tmp, "wb").close()

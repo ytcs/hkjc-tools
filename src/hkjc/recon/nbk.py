@@ -5,6 +5,7 @@ import numpy as np
 from numba import njit
 
 SQRT1_2 = 1.0 / math.sqrt(2.0)
+INV_SQRT2PI = 1.0 / math.sqrt(2.0 * math.pi)
 
 
 @njit(cache=True)
@@ -140,6 +141,142 @@ def horse_quick(A, X, ld0, tg0, dt, nt, td, yd, sdd, ta, ya, sda, inf):
         rx += r[i] * x[i]
         ld += math.log(c[0, i])
     return dc - rx + q0 + 2.0 * ld - ld0, x
+
+
+@njit(cache=True)
+def _quad_band_nb(ab, x):
+    n = x.shape[0]
+    q = 0.0
+    for i in range(n):
+        q += ab[0, i] * x[i] * x[i]
+    for i in range(n - 1):
+        q += 2.0 * ab[1, i] * x[i] * x[i + 1]
+    for i in range(n - 2):
+        q += 2.0 * ab[2, i] * x[i] * x[i + 2]
+    return q
+
+
+@njit(cache=True)
+def horse_newton(ab_base, r_base, tg0, dt, t_obs, y_obs, sd_obs, x0, k, w, sg, xo, wt, eps, sig_ab, n_it):
+    """Exact Numba kernel for core.Refit.horse's 1D along-track Newton solve + logdet.
+    Returns (J_q = quad + logdet(Hb), x)."""
+    n = x0.shape[0]
+    m = k.shape[0]
+    ab = ab_base.copy()
+    r = r_base.copy()
+    cst = 0.0
+    if t_obs.shape[0]:
+        add_obs(ab, r, tg0, dt, n, t_obs, y_obs, sd_obs, 1.0)
+        for i in range(t_obs.shape[0]):
+            v = y_obs[i] / sd_obs[i]
+            cst += v * v
+
+    x = x0.copy()
+    d = np.empty(m)
+    inv_sig = 1.0 / sig_ab
+    inv_sig2 = inv_sig * inv_sig
+
+    # Initial objective
+    rx = 0.0
+    for i in range(n):
+        rx += r[i] * x[i]
+    quad = _quad_band_nb(ab, x) - 2.0 * rx + cst
+    obj = quad
+    for i in range(m):
+        ki = k[i]
+        wi = w[i]
+        di = sg[i] * (x[ki] * (1.0 - wi) + x[ki + 1] * wi - xo[i])
+        d[i] = di
+        p = (1.0 - eps[i]) * 0.5 * math.erfc(-di * inv_sig * SQRT1_2) + 0.5 * eps[i]
+        obj += wt[i] * (-2.0 * math.log(p))
+
+    Hb = ab
+    cf = np.zeros_like(ab)
+    have_cf = False
+    x_try = np.empty(n)
+    d_try = np.empty(m)
+    g = np.empty(n)
+
+    for _ in range(n_it):
+        ax = band_matvec(ab, x)
+        for i in range(n):
+            g[i] = 2.0 * (ax[i] - r[i])
+        Hb = ab.copy()
+        for i in range(m):
+            u = d[i] * inv_sig
+            phi = math.exp(-0.5 * u * u) * INV_SQRT2PI
+            ei = eps[i]
+            om_e = 1.0 - ei
+            p = om_e * 0.5 * math.erfc(-u * SQRT1_2) + 0.5 * ei
+            gd = -2.0 * om_e * phi * inv_sig / p
+            hd = 2.0 * om_e * phi * u * inv_sig2 / p + 0.5 * gd * gd
+            if hd < 0.0:
+                hd = 0.0
+            ki = k[i]
+            wi = w[i]
+            om_w = 1.0 - wi
+            wti = wt[i]
+            gs = wti * gd * sg[i]
+            g[ki] += gs * om_w
+            g[ki + 1] += gs * wi
+            cw = 0.5 * wti * hd
+            Hb[0, ki] += cw * om_w * om_w
+            Hb[0, ki + 1] += cw * wi * wi
+            Hb[1, ki] += cw * wi * om_w
+        cf, ok = band_chol(Hb)
+        have_cf = ok
+        if not ok:
+            break
+        rhs = np.empty(n)
+        for i in range(n):
+            rhs[i] = -0.5 * g[i]
+        step = band_solve(cf, rhs)
+        desc = 0.0
+        for i in range(n):
+            desc -= g[i] * step[i]
+        if desc < 1e-6:
+            break
+        lam = 1.0
+        done = False
+        o2 = obj
+        q2 = quad
+        while lam > 1e-4:
+            rx2 = 0.0
+            for i in range(n):
+                xi = x[i] + lam * step[i]
+                x_try[i] = xi
+                rx2 += r[i] * xi
+            q2 = _quad_band_nb(ab, x_try) - 2.0 * rx2 + cst
+            o2 = q2
+            for i in range(m):
+                ki = k[i]
+                wi = w[i]
+                di = sg[i] * (x_try[ki] * (1.0 - wi) + x_try[ki + 1] * wi - xo[i])
+                d_try[i] = di
+                p = (1.0 - eps[i]) * 0.5 * math.erfc(-di * inv_sig * SQRT1_2) + 0.5 * eps[i]
+                o2 += wt[i] * (-2.0 * math.log(p))
+            if o2 <= obj:
+                done = True
+                break
+            lam *= 0.5
+        if not done:
+            break
+        gain = obj - o2
+        for i in range(n):
+            x[i] = x_try[i]
+        for i in range(m):
+            d[i] = d_try[i]
+        obj = o2
+        quad = q2
+        if gain < 1e-4:
+            break
+
+    if not have_cf:
+        cf, ok = band_chol(Hb)
+    ld = 0.0
+    for i in range(n):
+        ld += math.log(cf[0, i])
+    return quad + 2.0 * ld, x
 
 
 @njit(cache=True)
