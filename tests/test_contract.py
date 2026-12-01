@@ -181,7 +181,11 @@ def test_uncertainty_columns_add_in_quadrature_and_the_gap_grows_with_time_since
     idn = ct.uncertainty_columns(s, t, np.full(4, 0.2), [150.0, 300.0], "silk", np.array([10.0, 11.0]), np.full(4, 0.5))
     assert np.allclose(idn["sd_s_rel"] ** 2, out["sd_s_rel"] ** 2 + 0.5)
     assert np.allclose(out["sd_s_total"] ** 2, out["sd_s_rel"] ** 2 + out["sd_s_axis"] ** 2)
-    assert np.isnan(ct.uncertainty_columns(s, t, np.full(4, 0.2), [150.0], "circle", np.zeros(0))["sd_s_total"]).all()
+    # 0 labelled detections -> gap saturates at GAP_CAP (finite sd_s_rel and sd_s_total), while NaN dt stays NaN
+    no_det = ct.uncertainty_columns(s, t, np.full(4, 0.2), [150.0], "circle", np.zeros(0))
+    assert np.allclose(no_det["sd_s_gap"], ct.GAP_CAP)
+    assert np.isfinite(no_det["sd_s_rel"]).all() and np.isfinite(no_det["sd_s_total"]).all()
+    assert np.isnan(ct.gap_var([np.nan])[0])
 
 
 def test_ident_var_is_eps_times_the_mean_squared_offset_to_the_two_nearest_neighbours_across_within_the_lane():
@@ -279,33 +283,44 @@ def test_recon_quality_flags_clashes_high_clutter_and_low_boundary_pass():
 
 
 def test_far_unobs_flags_long_unobserved_stretches_far_behind_only():
-    """far_unobs: a run without observation >= FAR_MIN_S while >= FAR_BEHIND_M behind the leader; a short run far
-    behind, a long run close behind, and the stretch before the first render observation are not flagged."""
+    """far_unobs: continuous run >= FAR_MIN_S outside POS_WIN while >= FAR_BEHIND_M behind the leader (capped at the
+    finish line once the leader crosses) and d > 0; shoulders within POS_WIN, short runs, close horses, and pre-render
+    nodes are not flagged."""
     import polars as pl
 
     from hkjc.recon import contract as ct
 
-    t = np.round(np.arange(0.0, 60.0, 0.1), 1)
+    t = np.round(np.arange(0.0, 80.0, 0.1), 1)
     dist = 1000.0
-    lead_s = 17.0 * t
+    lead_s = 17.0 * t  # leader finishes at ~58.8 s
     rows = []
-    for h, gap in ((1, 0.0), (2, 10.0), (3, 40.0)):
+    for h, gap in ((1, 0.0), (2, 10.0), (3, 40.0), (4, 300.0)):
         s = lead_s - gap
         n = np.ones(len(t), int)
         n[t < 5.0] = 0  # before the first render observation
         if h == 3:
-            n[(t >= 20.0) & (t < 30.0)] = 0  # 10 s unobserved, 40 m behind: flagged
+            n[(t >= 20.0) & (t < 30.0)] = 0  # 10 s gap (strictly outside POS_WIN: 20.5..29.4), 40 m behind: flagged
             n[(t >= 40.0) & (t < 42.0)] = 0  # 2 s: too short
         if h == 2:
             n[(t >= 20.0) & (t < 30.0)] = 0  # 10 s unobserved but 10 m behind: not far
+        if h == 4:
+            n[:] = 0  # never seen, trails leader well past leader finish (58.8 s) until finishing at ~76.5 s
         rows.append(pl.DataFrame({"horse_no": h, "t": t, "s": s, "d": dist - s, "n_obs": n}))
     P = pl.concat(rows)
     far = ct.far_unobserved(P)
-    h3 = (P["horse_no"].to_numpy() == 3)
+    h3 = P["horse_no"].to_numpy() == 3
+    h4 = P["horse_no"].to_numpy() == 4
     tt = P["t"].to_numpy()
-    assert far[h3 & (tt >= 20.0) & (tt < 30.0)].all()
+    dd = P["d"].to_numpy()
+    # Inside 20..30 gap: shoulders within POS_WIN (0.5 s) of 19.9 and 30.0 are observed (not far_unobs); interior is
+    assert far[h3 & (tt >= 20.5) & (tt <= 29.4)].all()
+    assert not far[h3 & (tt >= 20.0) & (tt <= 20.4)].any()
+    assert not far[h3 & (tt >= 29.5) & (tt <= 29.9)].any()
     assert not far[h3 & (tt >= 40.0) & (tt < 42.0)].any()
     assert not far[P["horse_no"].to_numpy() == 2].any()
     assert not far[tt < 5.0].any()
+    # Tailed-off horse #4 stays far_unobs AFTER leader finishes (t > 58.8 s) while d >= FAR_BEHIND_M, then clears
+    assert far[h4 & (tt >= 60.0) & (dd >= ct.FAR_BEHIND_M)].all()
+    assert not far[h4 & (dd <= 0.0)].any()
     summ = ct.far_summary(P, far)
-    assert set(summ["far_unobs_s"]) == {3} and abs(summ["far_unobs_s"][3] - 10.0) < 0.2
+    assert set(summ["far_unobs_s"]) == {3, 4} and abs(summ["far_unobs_s"][3] - 9.0) < 0.2

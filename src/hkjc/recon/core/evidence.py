@@ -13,6 +13,9 @@ from .constants import (
     CAM_SD_S,
     CAM_WIN,
     CHUNK,
+    CLIP_PX,
+    CLIP_SD_S,
+    CLIP_W_FRAC,
     CLUTTER,
     CROSS_GAP,
     CROSS_LAT,
@@ -137,6 +140,35 @@ def legend_top(cy, panel_h: float) -> float:
     gap = np.diff(ys)
     i = int(np.argmax(gap))
     return float(ys[i]) if gap[i] >= 50 else 0.8 * panel_h
+
+
+def panel_edge_clipped(rows, panel_w) -> np.ndarray:
+    """Per detection (``rows``: [frame, cx, cy, w, h, conf] in panel px): True when the box touches a horizontal panel
+    edge (``x1 <= CLIP_PX`` or ``x2 >= panel_w - CLIP_PX``) and is narrower than ``CLIP_W_FRAC`` of that frame's median
+    interior box width. Full-width boxes merely grazing the edge are unaffected; truncated/pinned border boxes have
+    biased along-track s."""
+    rows = np.asarray(rows, float)
+    if not len(rows) or panel_w is None or panel_w <= 0:
+        return np.zeros(len(rows), bool)
+    fr, cx, bw = rows[:, 0].astype(int), rows[:, 1], rows[:, 3]
+    touch = (bw > 0) & (((cx - 0.5 * bw) <= CLIP_PX) | ((cx + 0.5 * bw) >= float(panel_w) - CLIP_PX))
+    if not touch.any():
+        return touch
+    o = np.argsort(fr, kind="stable")
+    splits = np.r_[0, np.flatnonzero(np.diff(fr[o])) + 1, len(o)]
+    ref_w = np.full(len(rows), np.nan)
+    for a, b in zip(splits[:-1], splits[1:]):
+        idx = o[a:b]
+        if not touch[idx].any():
+            continue
+        interior = idx[~touch[idx] & (bw[idx] > 0)]
+        if len(interior):
+            ref_w[idx] = float(np.median(bw[interior]))
+        else:
+            pos = bw[idx][bw[idx] > 0]
+            if len(pos):
+                ref_w[idx] = float(np.median(pos))
+    return touch & np.isfinite(ref_w) & (bw < CLIP_W_FRAC * ref_w)
 
 
 def occluder_edge(rows, panel_h: float, silk: bool = True):
@@ -364,7 +396,7 @@ def segments(t, s, lat, fr, members, cam_frames, edge=None):
     return seg, np.array(links, float).reshape(-1, 3)
 
 
-def chunks(t, s, lat, seg, cam):
+def chunks(t, s, lat, seg, cam, clip=None):
     """Per segment, its detections' means per CHUNK s. -> chunk id per detection and the chunk table."""
     key = np.c_[seg, np.floor((t - t.min()) / CHUNK).astype(int)]
     _u, cid = np.unique(key, axis=0, return_inverse=True)
@@ -372,19 +404,21 @@ def chunks(t, s, lat, seg, cam):
     nc = int(cid.max()) + 1 if len(cid) else 0
     n = np.bincount(cid, minlength=nc).astype(float)
     mt, ms, ml = (np.bincount(cid, x, nc) / n for x in (t, s, lat))
+    clipf = np.bincount(cid, np.asarray(clip, float), nc) / n if clip is not None else np.zeros(nc)
     # within-chunk scatter: squared residuals about the chunk's least-squares line in t (the horse's own motion is
     # not scatter), per coordinate over its row variance; a chunk of < 3 rows has none
     dt = t - mt[cid]
     stt = np.bincount(cid, dt * dt, nc)
     scat = np.zeros(nc)
-    for x, mx, sd in ((s, ms, SD_S), (lat, ml, SD_L)):
+    sd_s_var = SD_S**2 + (clipf * CLIP_SD_S) ** 2
+    for x, mx, var in ((s, ms, sd_s_var), (lat, ml, SD_L**2)):
         dx = x - mx[cid]
         sxx, stx = np.bincount(cid, dx * dx, nc), np.bincount(cid, dt * dx, nc)
         ssr = sxx - np.divide(stx * stx, stt, out=np.zeros(nc), where=stt > 0)
-        scat += np.maximum(ssr, 0.0) / sd**2
+        scat += np.maximum(ssr, 0.0) / var
     scat[n < 3] = 0.0
     camc = np.bincount(cid, cam.astype(float), nc) > 0
-    sds = np.sqrt(SD_S**2 / n + SD_S_COMMON**2 + np.where(camc, CAM_SD_S**2, 0.0))
+    sds = np.sqrt(SD_S**2 / n + SD_S_COMMON**2 + np.where(camc, CAM_SD_S**2, 0.0) + (clipf * CLIP_SD_S) ** 2)
     sdl = np.sqrt(SD_L**2 / n + SD_L_COMMON**2 + np.where(camc, CAM_SD_L**2, 0.0))
     chs = np.zeros(nc, int)
     chs[cid] = seg
@@ -434,18 +468,21 @@ def silk_costs(seg, n_seg, horses, feat, proto_no, proto):
     return out
 
 
-def view_maps(rows, t, s, lat, ph, panel_h, panel_w, silk_style, bend=None):
+def view_maps(rows, t, s, lat, ph, panel_h, panel_w, silk_style, bend=None, clip=None):
     """Per render frame with detections: a local affine map (s, lat) -> panel (cx, cy) fitted to the frame's horse
-    boxes (P(horse) >= 0.5; >= 4 of them, else the nearest frame's map), the frame's box count, and the visible
-    panel rows (below the disclaimer text, above the list band on the silk render)."""
+    boxes (P(horse) >= 0.5, preferring unclipped interior boxes; >= 4 of them, else the nearest frame's map), the
+    frame's box count, and the visible panel rows (below the disclaimer text, above the list band on the silk render)."""
     from ..video import DISCLAIMER_ROWS
 
     fr = rows[:, 0].astype(int)
     F, inv = np.unique(fr, return_inverse=True)
     A = np.full((len(F), 3, 2), np.nan)
     good = ph >= 0.5
+    fit = good & (~np.asarray(clip, bool)) if clip is not None else good
     for i in range(len(F)):
-        j = np.flatnonzero((inv == i) & good)
+        j = np.flatnonzero((inv == i) & fit)
+        if len(j) < 4:
+            j = np.flatnonzero((inv == i) & good)
         if len(j) < 4:
             continue
         M = np.c_[s[j] - s[j].mean(), lat[j] - lat[j].mean(), np.ones(len(j))]
@@ -552,13 +589,14 @@ def build_evidence(horses, T, members, pose, panel_h, silk_style, nums=None, sil
         cam = np.zeros(len(t), bool)
     if s_shift is not None:  # the final product's metric bias moves render s after the (label-free) segmentation
         s = s + s_shift(s)
-    cid, ch = chunks(t, s, lat, seg, cam)
+    clip = panel_edge_clipped(rows, panel_w)
+    cid, ch = chunks(t, s, lat, seg, cam, clip=clip)
     lo = np.full(n_seg, np.iinfo(np.int64).max)
     hi = np.full(n_seg, -1)
     np.minimum.at(lo, seg, fr)
     np.maximum.at(hi, seg, fr)
     ev = Evidence(np.asarray(horses, int), fr, t, s, lat, ph, seg, n_seg, links, lo, hi, cid, **ch, cam=cam)
-    ev.view = view_maps(rows, t, s, lat, ph, panel_h, panel_w, silk_style, bend)
+    ev.view = view_maps(rows, t, s, lat, ph, panel_h, panel_w, silk_style, bend, clip=clip)
     H = len(horses)
     ev.read_cost = np.zeros((n_seg, H))
     if nums is not None:

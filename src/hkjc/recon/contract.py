@@ -336,12 +336,12 @@ def node_pos_ok(crossings, P, dets) -> np.ndarray:
     return out
 
 
-def position_flag(run, P):
+def position_flag(run, P, dets=None):
     """Position flag of run ``run`` (its tracks, final labels and paths_video.parquet) given its final paths ``P``
     (polars). -> (crossing verdicts, per-row pos_ok of ``P``)."""
     import polars as pl
 
-    dets = _final_dets(run)
+    dets = _final_dets(run) if dets is None else dets
     Pv = pl.read_parquet(run.p("paths_video.parquet"), columns=["horse_no", "t", "s"])
     cr = position_crossings(run, P, Pv, dets)
     return cr, node_pos_ok(cr, P, dets)
@@ -401,10 +401,11 @@ def gap_dt(t, label_t) -> np.ndarray:
 
 
 def gap_var(dt) -> np.ndarray:
-    """Long-gap variance at dt seconds from the last labelled detection (NaN where dt is not finite)."""
+    """Long-gap variance at dt seconds from the last labelled detection (saturates at GAP_CAP^2 for +inf; NaN for NaN)."""
     dt = np.asarray(dt, float)
-    v = GAP_SA ** 2 * np.where(np.isfinite(dt), dt, 0.0) ** 3 / 3.0
-    return np.where(np.isfinite(dt), v / (1.0 + v / GAP_CAP ** 2), np.nan)
+    fin = np.isfinite(dt)
+    v = GAP_SA ** 2 * np.where(fin, dt, 0.0) ** 3 / 3.0
+    return np.where(fin, v / (1.0 + v / GAP_CAP ** 2), np.where(np.isposinf(dt), GAP_CAP ** 2, np.nan))
 
 
 def ident_var(P) -> dict:
@@ -481,34 +482,54 @@ def lat_m_err(venue, seg, sd_lat_m, dev, x) -> dict:
 
 # ------------------------------------------------------------------------------------------- beyond the render window
 # The render frames the leaders; a horse far behind falls off its trailing edge and its path there is inferred (from the
-# official times at the boundaries and the motion prior), not observed. A node is far_unobs when it lies in a run of
-# nodes without an observation lasting >= FAR_MIN_S, between the race's first render observation and the leader's
-# finish, and the horse is >= FAR_BEHIND_M behind the leader (the largest s of the field at that time) at the node.
+# official times at the boundaries and the motion prior), not observed. A node is far_unobs when it lies in a continuous
+# run lasting >= FAR_MIN_S, after the race's first render observation and before the horse finishes (d > 0), during which
+# the horse is unobserved (no final-labelled detection within POS_WIN s, matching pos_ok) and >= FAR_BEHIND_M behind the
+# leader (capped at the finish line once the leader crosses).
 FAR_MIN_S, FAR_BEHIND_M = 3.0, 25.0
 
 
-def far_unobserved(P) -> np.ndarray:
-    """Per row of the paths frame ``P`` (horse_no, t, s, d, n_obs): the far_unobs flag (rule above)."""
+def far_unobserved(P, dets=None) -> np.ndarray:
+    """Per row of the paths frame ``P`` (horse_no, t, s, d, n_obs): the far_unobs flag (rule above).
+
+    ``dets``: optional ``{horse: sorted final-labelled detection times}`` (as used by ``node_pos_ok``); when omitted,
+    falls back to grid nodes with ``n_obs > 0`` using the same ``POS_WIN`` window.
+    """
     import polars as pl
 
     tk = (P["t"].to_numpy() * 100).round().astype(np.int64)
-    s = P["s"].to_numpy()
+    s = P["s"].to_numpy().astype(float)
+    d = P["d"].to_numpy().astype(float)
     n = P["n_obs"].to_numpy()
     hno = P["horse_no"].to_numpy()
     out = np.zeros(len(P), bool)
-    if not len(P) or not (n > 0).any():
+    if not len(P):
         return out
+    t = tk / 100.0
+    if dets is not None:
+        det_mins = [float(v[0]) for v in dets.values() if len(v)]
+        if not det_mins and not (n > 0).any():
+            return out
+        t0 = min(det_mins) if det_mins else float(t[n > 0].min())
+    else:
+        if not (n > 0).any():
+            return out
+        t0 = float(t[n > 0].min())
+    dist = float(np.nanmedian(s + d))
     lead = pl.DataFrame({"tk": tk, "s": s}).group_by("tk").agg(pl.col("s").max())
     lead = dict(zip(lead["tk"].to_list(), lead["s"].to_list()))
-    behind = s - np.array([lead[k] for k in tk]) <= -FAR_BEHIND_M
-    t = tk / 100.0
-    t0 = float(t[n > 0].min())
-    fin = t[P["d"].to_numpy() <= 0]
-    t1 = float(fin.min()) if len(fin) else float(t.max())
+    lead_s = np.minimum(np.array([lead[k] for k in tk], float), dist)
+    behind = (s - lead_s) <= -FAR_BEHIND_M
     for h in np.unique(hno):
         idx = np.flatnonzero(hno == h)
         idx = idx[np.argsort(t[idx], kind="stable")]
-        live = (t[idx] >= t0) & (t[idx] <= t1) & (n[idx] == 0)
+        th = t[idx]
+        if dets is not None:
+            obs_t = dets.get(int(h), np.zeros(0))
+        else:
+            obs_t = th[n[idx] > 0]
+        obs = _near(obs_t, th, POS_WIN)
+        live = (th >= t0) & (d[idx] > 0) & (~obs) & behind[idx]
         k = 0
         while k < len(idx):
             if not live[k]:
@@ -517,9 +538,8 @@ def far_unobserved(P) -> np.ndarray:
             j = k
             while j + 1 < len(idx) and live[j + 1]:
                 j += 1
-            if t[idx[j]] - t[idx[k]] >= FAR_MIN_S:
-                run = idx[k:j + 1]
-                out[run] = behind[run]
+            if th[j] - th[k] >= FAR_MIN_S:
+                out[idx[k:j + 1]] = True
             k = j + 1
     return out
 
@@ -649,10 +669,12 @@ def describe(stretches, frozen=(), crossings=(), anchors=None, quality=None) -> 
                                    "hold_s": FROZEN_HOLD, "rule": "the same near-cloth list read (all slots the field "
                                    "fills, <= 1 inversion against ascending order) held >= hold_s: its frames are not "
                                    "legend reads for the silk gate, and no stretch spans the window"}},
-        "far_unobs": {"min_s": FAR_MIN_S, "behind_m": FAR_BEHIND_M, "rule": "node in a run of nodes without a render "
-                      "observation lasting >= min_s, between the race's first render observation and the leader's finish, "
-                      "with the horse >= behind_m behind the leader at the node: the position is inferred, not seen; the "
-                      "race's share of horse-time and seconds per horse are in quality"},
+        "far_unobs": {"min_s": FAR_MIN_S, "behind_m": FAR_BEHIND_M, "obs_win_s": POS_WIN,
+                      "rule": "node in a continuous run lasting >= min_s, after the race's first render observation "
+                      "and before the horse finishes (d > 0), with no final-labelled detection within obs_win_s "
+                      "(matching pos_ok) and the horse >= behind_m behind the leader (capped at the finish line once "
+                      "the leader crosses): the position is inferred, not seen; the race's share of horse-time and "
+                      "seconds per horse are in quality"},
         "pos_ok": {"crossings": _finite(list(crossings)), "win_s": POS_WIN, "tau_m": POS_TAU, "firm_sd_m": FIRM_SD,
                    "min_field": POS_MIN_FIELD,
                    "crossing_rule": "pass = observed (final-labelled detection within win_s of the final path's "

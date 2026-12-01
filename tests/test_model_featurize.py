@@ -266,3 +266,55 @@ def test_bend_curvature_and_featurize_race_end_to_end(tmp_path):
     m_map = dict(zip(horse_dir["horse_no"].to_list(), horse_dir["mean_det_margin"].to_list()))
     assert m_map[1] == pytest.approx(9.0)
     assert m_map[4] == pytest.approx(2.0)
+
+
+def test_far_unobs_excluded_from_lanes_clearance_cover_and_box():
+    info = _mock_info(venue="ST", distance=1200.0, course="A", surface="turf", date="20260301")
+    ts = np.round(np.arange(0.0, 75.0, BOX_GRID), 2)
+    n_t = len(ts)
+    # h1 leader; h2 and h3 close behind h1 (observed); h4 trapped right behind h5, both far_unobs=True on [20, 50]
+    specs = [
+        (1, 0.0, 1.0, False),
+        (2, -1.5, 3.0, False),
+        (3, -3.0, 5.0, False),
+        (4, -35.0, 1.0, True),
+        (5, -33.5, 1.0, True),
+        (6, -35.0, 3.0, True),
+    ]
+    rows = []
+    for h_no, s_off, lat_val, is_far in specs:
+        s_h = np.clip(16.0 * ts + s_off, 0.0, 1200.0)
+        far_h = ((ts >= 20.0) & (ts <= 50.0)) if is_far else np.zeros(n_t, dtype=bool)
+        rows.append(
+            pl.DataFrame(
+                {
+                    "horse_no": np.full(n_t, h_no, dtype=np.int64),
+                    "t": ts,
+                    "s": s_h,
+                    "lat": np.full(n_t, lat_val),
+                    "sd_s": np.full(n_t, 0.2),
+                    "sd_lat": np.full(n_t, 0.15),
+                    "sd_s_rel": np.full(n_t, 0.5),
+                    "valid": ~far_h,
+                    "pos_ok": ~far_h,
+                    "far_unobs": far_h,
+                }
+            )
+        )
+    paths = pl.concat(rows)
+    node_df, horse_df, meta = featurize_paths(
+        paths, info, t_r0=0.0, contract={"quality": {"recon_ok": True, "far_unobs_share": 0.2}}
+    )
+    assert meta["far_unobs_share"] == pytest.approx(0.2)
+    far_rows = node_df.filter(pl.col("far_unobs"))
+    assert far_rows["lane_units"].is_nan().all()
+    assert not far_rows["free"].any()
+    assert not far_rows["cover"].any()
+    assert not far_rows["enclosed"].any()
+    assert not far_rows["boxed_in"].any()
+    assert (far_rows["p_enclosed"].to_numpy() == 0.0).all()
+
+    h1 = horse_df.filter(pl.col("horse_no") == 1).row(0, named=True)
+    h4 = horse_df.filter(pl.col("horse_no") == 4).row(0, named=True)
+    assert h1["far_unobs_frac"] == 0.0
+    assert 0.3 < h4["far_unobs_frac"] < 0.6

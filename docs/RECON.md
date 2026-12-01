@@ -368,9 +368,13 @@ between segments (≤ 1 s, ≤ 3 m at the segment's speed, ≤ 1 unit across). E
 one segment per horse per frame (enforced with +∞ penalty in `label_terms` and `Refit.d_lab`, and repaired in every
 move generator). A segment's detections are summarised by their means per `CHUNK` (0.5 s), sd
 √(0.8²/n + `SD_S_COMMON`²) along and √(0.35²/n + `SD_L_COMMON`²) across, plus `CAM_SD_S`/`CAM_SD_L` within `CAM_WIN`
-of a camera transition. The within-chunk scatter (per coordinate, the squared residuals about the chunk's least-squares
-line in t over the row variance, so a horse's own motion inside the chunk is not scatter; none for a chunk of < 3
-rows) is a label-independent cost of a labelled chunk. The hard
+of a camera transition, and `clip_frac × CLIP_SD_S` (`CLIP_SD_S` = 2 m) along when detections touch a horizontal panel
+edge (`core.panel_edge_clipped`: `x1 <= CLIP_PX` or `x2 >= panel_w - CLIP_PX`, `CLIP_PX` = 2 px) and are truncated in
+width (`w < CLIP_W_FRAC` × frame median interior width, `CLIP_W_FRAC` = 0.85, where the render clips or pins avatars
+against the border). The within-chunk scatter (per coordinate, the squared residuals about the chunk's
+least-squares line in t over the row variance, using the clipped along-track variance on clipped chunks, so a horse's
+own motion inside the chunk is not scatter; none for a chunk of < 3 rows) is a label-independent cost of a labelled
+chunk. The hard
 appearance and number splits of `observe` still cut tracklets; in the core they are only extra cuts with no link.
 
 **Per-box P(horse).** `core.p_horse` gives `P_GHOST` (0.01) to a short-lived box (tracklet < 50 detections) in an
@@ -384,7 +388,8 @@ tracklets (IoU or spatial overlap) get `P_DUP` (0.15), which propagates to short
 detection by P.
 
 **Detection term.** Per render frame, a local affine map from (s, lat) to panel px is fitted to the frame's horse
-boxes (`core.view_maps`: ≥ 4 boxes with P ≥ 0.5, else the nearest frame's map). A runner's P(in view) is the
+boxes (`core.view_maps`: ≥ 4 unclipped interior boxes with P ≥ 0.5, falling back to all P ≥ 0.5 boxes, else the nearest
+frame's map). A runner's P(in view) is the
 probability that its posterior projects inside the visible panel, between the disclaimer text and the list band
 (silk render), with `VIEW_PX` px added to the projected sd (`core.in_view`). Occluded or off-panel runners are
 unobserved, so their missing box is no evidence.
@@ -638,11 +643,12 @@ after the path and metre columns and writes `contract.json` and `det_margins_fin
 - Lateral-metre error (`contract.lat_m_err`, provisional): `sd_lat_m_horse`, `sd_lat_m_node` (Sha Tin bend/home only),
   `sd_lat_m_scale` (race-level shared scale sd wherever `lat_m` is defined), and `sd_lat_m_total`.
 - `det_margins_final.npz`: per tracks row, 2 log(p/(1 − p)) of the final label from `core.probability_output` (NaN where unlabelled).
-- `far_unobs`: the horse is beyond the render's window (`contract.far_unobserved`): the node lies in a run of ≥
-  `FAR_MIN_S` (3 s) without a render observation, between the race's first render observation and the leader's finish,
-  and the horse is ≥ `FAR_BEHIND_M` (25 m) behind the leader there. Its position at such a node is inferred from the
-  official times and the motion prior, not seen; `pos_ok` is false there too (unobserved), but `far_unobs` marks the
-  stretches where the inferred order itself is unreliable.
+- `far_unobs`: the horse is beyond the render's window (`contract.far_unobserved`): the node lies in a continuous run
+  lasting ≥ `FAR_MIN_S` (3 s), after the race's first render observation and before the horse finishes (`d > 0`),
+  during which the horse has no final-labelled detection within `POS_WIN` (0.5 s, matching `pos_ok`) and is ≥
+  `FAR_BEHIND_M` (25 m) behind the leader (capped at the finish line once the leader crosses). Its position at such a
+  node is inferred from the official times and the motion prior, not seen; `pos_ok` is guaranteed false there too, and
+  `far_unobs` marks the stretches where the inferred order itself is unreliable.
 - `contract.json`: race-level `quality` (`recon_ok`, `flags`, `clash_frames`, `clutter_rate`, `boundary_pass_rate`,
   `far_unobs_share` (share of horse-time) and `far_unobs_s` (seconds per flagged horse); `far_unobs` does not enter
   `recon_ok`),

@@ -213,3 +213,38 @@ def test_a_non_finishers_path_ends_at_its_last_labelled_detection_or_last_offici
     assert out[4].t[-1] == 60.0 and len(out[4].s) == len(out[4].t)  # last detection after its last official time
     assert out[5].t[-1] == 48.5  # last official time (400 m) after its last detection (30 s): the path runs to it
     assert len(out[1].t) == 1601
+
+
+def test_repel_paths_ignores_stopped_horse_past_its_end_time(tmp_path):
+    from types import SimpleNamespace
+
+    class _Info:
+        distance = 1200.0
+        width = 20.0
+
+        @staticmethod
+        def official_boundaries():
+            return [800.0, 400.0, 0.0], {1: [25.0, 50.0, 75.0], 2: [25.0, np.nan, np.nan]}
+
+    tg = np.arange(0.0, 60.0 + 1e-9, 0.1)
+    n = len(tg)
+    s = 16.0 * tg
+    # Both horses sit on the exact same lateral path (lat=5.0), unobserved after t=25 s; horse 2 stopped at t=25 s.
+    p1 = Path(1, tg, s, np.full(n, 5.0), np.full(n, 0.2), np.full(n, 0.5),
+              np.where(tg <= 25.0, 1, 0), {"render": 250})
+    p2 = Path(2, tg, s, np.full(n, 5.0), np.full(n, 0.2), np.full(n, 0.5),
+              np.where(tg <= 25.0, 1, 0), {"render": 250})
+    # Simple banded precision matrix (3 diagonals, upper-banded format)
+    Al = [np.vstack([np.zeros((2, n)), np.ones(n)]) for _ in range(2)]
+    st = SimpleNamespace(tg=tg, Al=Al)
+
+    run = RaceRun.__new__(RaceRun)
+    run.dir = tmp_path
+    run.info = _Info()
+    run._nonfin = {2: 750.0}
+    np.savez(tmp_path / "tracks.npz", t=np.array([25.0, 55.0]))
+    np.savez(tmp_path / "det_labels_final.npz", labels=np.array([2, 1]))
+
+    out = run._repel_paths({1: p1, 2: p2}, st, [1, 2])
+    # After t=25 s horse 2 is stopped -> must not laterally repel horse 1
+    assert np.allclose(out[1].lat[tg > 26.0], 5.0, atol=1e-6)

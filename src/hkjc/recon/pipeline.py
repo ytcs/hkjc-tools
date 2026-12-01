@@ -1477,9 +1477,10 @@ class RaceRun:
         stretches, _rows = ct.flag_stretches(self, P)
         valid_col = np.concatenate([ct.node_valid(stretches, h, p.t) for h, p in paths.items()])
         P = P.with_columns(valid=pl.Series(valid_col))
-        crossings, pos = ct.position_flag(self, P)
+        dets = ct._final_dets(self)
+        crossings, pos = ct.position_flag(self, P, dets=dets)
         P = P.with_columns(pos_ok=pl.Series(pos))
-        far = ct.far_unobserved(P)
+        far = ct.far_unobserved(P, dets=dets)
         P = P.with_columns(far_unobs=pl.Series(far))
         T = np.load(self.p("tracks.npz"), allow_pickle=True)
         Lf = np.load(self.p("det_labels_final.npz"))["labels"]
@@ -1800,6 +1801,24 @@ class RaceRun:
         o = np.argsort(fr, kind="stable")
         return lambda f: np.interp(np.asarray(f, float), fr[o].astype(float), t[o])
 
+    def _nonfin_end_times(self) -> dict[int, float]:
+        """{horse: end time (s)} for each stopped horse in ``_nonfin``: the later of its last labelled detection and
+        its last visible official time, or -inf if it has neither."""
+        if not self._nonfin:
+            return {}
+        T = np.load(self.p("tracks.npz"), allow_pickle=True)
+        lab = np.load(self.p("det_labels_final.npz"))["labels"]
+        _bnd, cum = self.info.official_boundaries()
+        out = {}
+        for h in self._nonfin:
+            tl = T["t"][lab == h]
+            c = np.asarray(cum.get(h, []), float)
+            ends = [float(tl.max())] if len(tl) else []
+            if np.isfinite(c).any():
+                ends.append(float(np.nanmax(c)))
+            out[int(h)] = max(ends) if ends else -np.inf
+        return out
+
     def _repel_paths(self, paths: dict, st, horses: list[int]) -> dict:
         """Apply observation-faithful lateral exclusion over occlusion gaps on the final paths."""
         from . import core
@@ -1808,11 +1827,15 @@ class RaceRun:
         active = [h for h in horses if h in paths and len(paths[h].t) == len(st.tg)]
         if len(active) < 2:
             return paths
+        stop_t = self._nonfin_end_times()
         S = np.stack([paths[h].s for h in active], axis=0)
         L0 = np.stack([paths[h].lat for h in active], axis=0)
         n_obs = np.stack([paths[h].n_obs for h in active], axis=0)
         Al = [st.Al[col[h]] for h in active]
         in_race = (S > core.REPEL_S_START) & (S < float(self.info.distance) - core.REPEL_D_END)
+        for k, h in enumerate(active):
+            if int(h) in stop_t:
+                in_race[k] &= paths[h].t <= stop_t[int(h)]
         L1 = core.repel_lateral(S, L0, Al, n_obs, in_race, float(self.info.width))
         out = dict(paths)
         for k, h in enumerate(active):
@@ -1825,21 +1848,14 @@ class RaceRun:
         time (the boundary it still ran to, a fused observation; no prior-only extension to the grid's end); one with
         neither has no path."""
         out = dict(paths)
-        if not self._nonfin:
+        stop_t = self._nonfin_end_times()
+        if not stop_t:
             return out
-        T = np.load(self.p("tracks.npz"), allow_pickle=True)
-        lab = np.load(self.p("det_labels_final.npz"))["labels"]
-        _bnd, cum = self.info.official_boundaries()
-        for h in self._nonfin:
+        for h, t_end in stop_t.items():
             if h not in out:
                 continue
             p = out[h]
-            tl = T["t"][lab == h]
-            c = np.asarray(cum.get(h, []), float)
-            ends = [float(tl.max())] if len(tl) else []
-            if np.isfinite(c).any():
-                ends.append(float(np.nanmax(c)))
-            k = int(np.searchsorted(p.t, max(ends), side="right")) if ends else 0
+            k = int(np.searchsorted(p.t, t_end, side="right")) if np.isfinite(t_end) else 0
             if k < 2:
                 del out[h]
             elif k < len(p.t):

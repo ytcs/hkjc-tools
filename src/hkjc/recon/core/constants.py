@@ -40,6 +40,9 @@ ENC_T, ENC_S, ENC_LAT = 0.2, 3.0, 1.5  # another tracklet starts or ends here (s
 CAM_RESID = 1.5  # px: a sequential pose step with a larger residual (or none) is a render camera transition
 CAM_SD_S, CAM_SD_L = 1.0, 0.5  # extra chunk sd within CAM_WIN of a camera transition
 CAM_WIN = 0.3  # s
+CLIP_PX = 2.0  # px: box touching a horizontal panel edge (x1 <= CLIP_PX or x2 >= panel_w - CLIP_PX)
+CLIP_W_FRAC = 0.85  # edge-touching box narrower than CLIP_W_FRAC * frame median width is truncated/pinned by the border
+CLIP_SD_S = 2.0  # m: extra along-track chunk sd for panel-edge-clipped boxes (panel border biases/pins s)
 DUP_MAX_OVL = 30  # overlapping render frames (<=3 s) at a tracklet handoff that qualify as a duplicate box
 DUP_S, DUP_LAT = 1.0, 0.30  # m, render units: box proximity of a handoff duplicate (same horse boxed twice)
 LINK_TRACK, LINK_WEAK, LINK_CROSS = 4.0, 1.0, 2.0  # -2 log link rewards: tracker continuity / jump or camera / cross

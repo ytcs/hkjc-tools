@@ -195,14 +195,17 @@ def era_lat_metres(d, t, lat, sd_lat, t_r0: float, info) -> dict:
     return {"lat_m_cal": lat_m, "sd_lat_m_cal": sd_m, "lat_m_source": src, "seg": seg}
 
 
-def lane_features(t, d, lat, sd_lat, seg, venue: str, date: str) -> tuple[dict, dict]:
+def lane_features(t, d, lat, sd_lat, seg, venue: str, date: str, far_unobs=None) -> tuple[dict, dict]:
     """Scale-free lateral position in abreast-pitch lane units (1 = rail, 2 = two-wide, 3 = 3+).
 
+    Nodes flagged ``far_unobs`` are excluded from pitch/origin estimation and receive NaN lane units.
     Returns ``({"lane_units", "lane"}, per_class_meta)``.
     """
     t_arr, d_arr, lat_arr, sdl_arr = (np.asarray(x, float) for x in (t, d, lat, sd_lat))
     seg_arr = np.asarray(seg).astype(str)
     firm = np.isfinite(lat_arr) & (sdl_arr < LANE_FIRM)
+    if far_unobs is not None:
+        firm &= ~np.asarray(far_unobs, bool)
     tk = np.round(t_arr / LANE_GRID).astype(np.int64)
     grid = np.abs(t_arr / LANE_GRID - tk) < 1e-6
 
@@ -320,18 +323,26 @@ def _dense_grid(horse_no, t, *cols):
     return hi, ki, horses, grids
 
 
-def free_mask(horse_no, t, s, lat, sd_s, pitch) -> np.ndarray:
+def free_mask(horse_no, t, s, lat, sd_s, pitch, far_unobs=None) -> np.ndarray:
     """Scale-free clear-running mask per node.
 
-    True when the horse is firm (``sd_s < FIRM_SD``) with finite ``s``, ``lat``, and ``pitch``,
-    and no other firm horse lies within :data:`FREE_DS` m along and :data:`FREE_DLANE` lane
-    pitches across at the same time step.
+    True when the horse is firm (``sd_s < FIRM_SD``) and not ``far_unobs``, with finite ``s``,
+    ``lat``, and ``pitch``, and no other such horse lies within :data:`FREE_DS` m along and
+    :data:`FREE_DLANE` lane pitches across at the same time step.
     """
     if len(horse_no) == 0:
         return np.zeros(0, dtype=bool)
-    hi, ki, horses, (s_g, lat_g, sds_g, p_g) = _dense_grid(horse_no, t, s, lat, sd_s, pitch)
+    far_arr = np.zeros(len(horse_no), dtype=float) if far_unobs is None else np.asarray(far_unobs, float)
+    hi, ki, horses, (s_g, lat_g, sds_g, p_g, far_g) = _dense_grid(horse_no, t, s, lat, sd_s, pitch, far_arr)
     n_h = len(horses)
-    firm = np.isfinite(s_g) & np.isfinite(lat_g) & np.isfinite(p_g) & (p_g > 0) & (sds_g < FIRM_SD)
+    firm = (
+        np.isfinite(s_g)
+        & np.isfinite(lat_g)
+        & np.isfinite(p_g)
+        & (p_g > 0)
+        & (sds_g < FIRM_SD)
+        & ~(far_g > 0.5)
+    )
     ds = np.abs(s_g[None, :, :] - s_g[:, None, :])
     dl = np.abs(lat_g[None, :, :] - lat_g[:, None, :]) / p_g[:, None, :]
     eye = np.eye(n_h, dtype=bool)[:, :, None]
@@ -341,17 +352,19 @@ def free_mask(horse_no, t, s, lat, sd_s, pitch) -> np.ndarray:
     return is_free[hi, ki]
 
 
-def cover_mask(horse_no, t, s, lane_units) -> np.ndarray:
+def cover_mask(horse_no, t, s, lane_units, far_unobs=None) -> np.ndarray:
     """Per-node drafting/cover mask.
 
-    True when the horse has finite ``s`` and ``lane_units`` and another such horse is
-    ``COVER_DS[0] <= s_j - s_i <= COVER_DS[1]`` m ahead with ``|Δlane_units| < COVER_DLANE``.
+    True when the horse has finite ``s`` and ``lane_units`` (and is not ``far_unobs``) and another
+    such horse is ``COVER_DS[0] <= s_j - s_i <= COVER_DS[1]`` m ahead with
+    ``|Δlane_units| < COVER_DLANE``.
     """
     if len(horse_no) == 0:
         return np.zeros(0, dtype=bool)
-    hi, ki, horses, (s_g, lu_g) = _dense_grid(horse_no, t, s, lane_units)
+    far_arr = np.zeros(len(horse_no), dtype=float) if far_unobs is None else np.asarray(far_unobs, float)
+    hi, ki, horses, (s_g, lu_g, far_g) = _dense_grid(horse_no, t, s, lane_units, far_arr)
     n_h = len(horses)
-    ok = np.isfinite(s_g) & np.isfinite(lu_g)
+    ok = np.isfinite(s_g) & np.isfinite(lu_g) & ~(far_g > 0.5)
     ds = s_g[None, :, :] - s_g[:, None, :]
     dl = np.abs(lu_g[None, :, :] - lu_g[:, None, :])
     eye = np.eye(n_h, dtype=bool)[:, :, None]
@@ -471,14 +484,16 @@ def _prob_walls(s_g, lat_g, lu_g, p_g, sds_g, sdl_g):
     return np.where(ok, p_ahead * p_outside * p_inside, 0.0)
 
 
-def box_features(horse_no, t, s, d, lat, sd_s, sd_lat, lane_units, seg, used: dict) -> dict:
+def box_features(horse_no, t, s, d, lat, sd_s, sd_lat, lane_units, seg, used: dict, far_unobs=None) -> dict:
     """Binary and probabilistic traffic/box-in indicators per node.
 
     Pass field-relative uncertainty (``sd_s_rel`` if available, otherwise ``sd_s``) as ``sd_s``
     so pair wall probabilities reflect along-track gap, per-horse, and identity uncertainty.
+    Nodes flagged ``far_unobs`` are excluded as both subjects and walls.
 
     Returns dict with boolean ``enclosed``, ``boxed_in``, ``enclosed_late`` and float
-    ``p_enclosed``, ``p_enclosed_late`` (in ``[0, 1]``, ``0.0`` where ``lane_units`` is NaN).
+    ``p_enclosed``, ``p_enclosed_late`` (in ``[0, 1]``, ``0.0`` where ``lane_units`` is NaN or
+    ``far_unobs`` is True).
     """
     n = len(horse_no)
     if n == 0:
@@ -493,9 +508,11 @@ def box_features(horse_no, t, s, d, lat, sd_s, sd_lat, lane_units, seg, used: di
         }
 
     pitch = _segment_pitch_array(seg, used)
-    hi, ki, _horses, (s_g, d_g, lat_g, lu_g, p_g, sds_g, sdl_g) = _dense_grid(
-        horse_no, t, s, d, lat, lane_units, pitch, sd_s, sd_lat
+    far_arr = np.zeros(n, dtype=float) if far_unobs is None else np.asarray(far_unobs, float)
+    hi, ki, _horses, (s_g, d_g, lat_g, lu_g, p_g, sds_g, sdl_g, far_g) = _dense_grid(
+        horse_no, t, s, d, lat, lane_units, pitch, sd_s, sd_lat, far_arr
     )
+    lu_g = np.where(far_g > 0.5, np.nan, lu_g)
     valid = np.isfinite(lu_g) & np.isfinite(s_g) & np.isfinite(p_g) & (p_g > 0)
     _ahead, enc, nearest = _binary_walls(s_g, lat_g, lu_g, p_g)
 
@@ -612,12 +629,15 @@ def horse_trip_summary(
         ordered = sorted(early_pos, key=lambda h: early_pos[h], reverse=True)
         early_rank = {h: i / (len(ordered) - 1) for i, h in enumerate(ordered)}
 
-    # Rail baseline in lat_m_cal on bends (innermost firm bend node median across time)
-    bend_mask_all = (node_df["seg"].to_numpy() == "bend") & np.isfinite(node_df["lat_m_cal"].to_numpy())
+    # Rail baseline in lat_m_cal on bends (innermost firm bend node median across time, excluding far_unobs)
+    has_far_col = "far_unobs" in node_df.columns
+    not_far_all = ~node_df["far_unobs"].to_numpy().astype(bool) if has_far_col else np.ones(node_df.height, dtype=bool)
+    bend_mask_all = (node_df["seg"].to_numpy() == "bend") & np.isfinite(node_df["lat_m_cal"].to_numpy()) & not_far_all
     if bend_mask_all.any():
-        b_df = node_df.filter(
-            (pl.col("seg") == "bend") & pl.col("lat_m_cal").is_finite() & (pl.col("sd_lat") < LANE_FIRM)
-        )
+        b_expr = (pl.col("seg") == "bend") & pl.col("lat_m_cal").is_finite() & (pl.col("sd_lat") < LANE_FIRM)
+        if has_far_col:
+            b_expr = b_expr & ~pl.col("far_unobs")
+        b_df = node_df.filter(b_expr)
         if b_df.height:
             rail_m_bend = float(b_df.group_by("t").agg(pl.col("lat_m_cal").min())["lat_m_cal"].median())
         else:
@@ -646,25 +666,28 @@ def horse_trip_summary(
         in_race = seg_h != ""
         has_valid = "valid" in g.columns
         has_pos_ok = "pos_ok" in g.columns
+        has_far = "far_unobs" in g.columns
         val_h = g["valid"].to_numpy().astype(bool) if has_valid else np.zeros(len(t_h), dtype=bool)
         pok_h = g["pos_ok"].to_numpy().astype(bool) if has_pos_ok else np.zeros(len(t_h), dtype=bool)
+        far_h = g["far_unobs"].to_numpy().astype(bool) if has_far else np.zeros(len(t_h), dtype=bool)
+        obs_h = ~far_h
 
         # Bend width (full, early-bend ground loss vs bend-exit peel-out) and integrated excess ground
-        on_bend = (seg_h == "bend") & np.isfinite(lu_h)
+        on_bend = (seg_h == "bend") & np.isfinite(lu_h) & obs_h
         on_bend_early = on_bend & (d_h > hs_len + BEND_EXIT_M)
         on_bend_exit = on_bend & (d_h <= hs_len + BEND_EXIT_M)
         bend_lu_mean = float(np.mean(lu_h[on_bend])) if on_bend.sum() >= 10 else np.nan
         bend_early_lu_mean = float(np.mean(lu_h[on_bend_early])) if on_bend_early.sum() >= 10 else np.nan
         bend_exit_lu_mean = float(np.mean(lu_h[on_bend_exit])) if on_bend_exit.sum() >= 10 else np.nan
-        on_bend_m = (seg_h == "bend") & np.isfinite(lm_h)
+        on_bend_m = (seg_h == "bend") & np.isfinite(lm_h) & obs_h
         bend_lm_mean = float(np.mean(lm_h[on_bend_m])) if on_bend_m.sum() >= 10 else np.nan
 
         kappa = bend_curvature(d_h, info.geometry)
         ds_step = np.maximum(np.diff(s_h, prepend=s_h[0]), 0.0) if len(s_h) else np.zeros(0)
         dtheta = kappa * ds_step
-        bend_pts = (dtheta > 0) & np.isfinite(lu_h)
+        bend_pts = (dtheta > 0) & np.isfinite(lu_h) & obs_h
         ge_lu = float(np.sum(np.maximum(lu_h[bend_pts] - 1.0, 0.0) * dtheta[bend_pts])) if bend_pts.any() else np.nan
-        bend_pts_m = (dtheta > 0) & np.isfinite(lm_h) & np.isfinite(rail_m_bend)
+        bend_pts_m = (dtheta > 0) & np.isfinite(lm_h) & np.isfinite(rail_m_bend) & obs_h
         ge_m = (
             float(np.sum(np.maximum(lm_h[bend_pts_m] - rail_m_bend, 0.0) * dtheta[bend_pts_m]))
             if bend_pts_m.any()
@@ -678,11 +701,11 @@ def horse_trip_summary(
         )
 
         # Cover fraction in drafting window [200 m run .. 500 m to go]
-        cov_win = (s_h >= COVER_START_S) & (d_h >= COVER_END_D) & np.isfinite(lu_h)
+        cov_win = (s_h >= COVER_START_S) & (d_h >= COVER_END_D) & np.isfinite(lu_h) & obs_h
         cov_frac = float(cov_h[cov_win].mean()) if cov_win.sum() >= 20 else np.nan
 
         # Collider-free mid-late traffic window [200..550 m to go] (strictly before final sprint)
-        ml_win = (d_h >= MIDLATE_D[0]) & (d_h <= MIDLATE_D[1]) & np.isfinite(lu_h)
+        ml_win = (d_h >= MIDLATE_D[0]) & (d_h <= MIDLATE_D[1]) & np.isfinite(lu_h) & obs_h
         enc_ml_s = float(enc_h[ml_win].sum() * BOX_GRID)
         p_enc_ml_max = _rolling_mean_1d(penc_h[ml_win], BOX_MIN_N) if ml_win.sum() >= BOX_MIN_N else 0.0
         p_enc_ml_s = float(penc_h[ml_win].sum() * BOX_GRID)
@@ -692,6 +715,7 @@ def horse_trip_summary(
         free_frac = float(free_h[in_race].mean()) if n_ir else np.nan
         valid_frac = float(val_h[in_race].mean()) if (n_ir and has_valid) else np.nan
         pos_ok_frac = float(pok_h[in_race].mean()) if (n_ir and has_pos_ok) else np.nan
+        far_unobs_frac = float(far_h[in_race].mean()) if (n_ir and has_far) else np.nan
         free_valid_frac = float((free_h & val_h)[in_race].mean()) if (n_ir and has_valid) else np.nan
         free_pos_ok_frac = float((free_h & pok_h)[in_race].mean()) if (n_ir and has_pos_ok) else np.nan
 
@@ -727,6 +751,7 @@ def horse_trip_summary(
                 "free_pos_ok_frac": free_pos_ok_frac,
                 "valid_frac": valid_frac,
                 "pos_ok_frac": pos_ok_frac,
+                "far_unobs_frac": far_unobs_frac,
                 "mean_det_margin": float(det_margins.get(h_int, np.nan)) if det_margins is not None else np.nan,
                 "recon_ok": recon_ok,
             }
@@ -765,17 +790,20 @@ def featurize_paths(
     sdl_arr = paths["sd_lat"].to_numpy().astype(float)
     sds_arr = paths["sd_s"].to_numpy().astype(float)
     sds_rel = paths["sd_s_rel"].to_numpy().astype(float) if "sd_s_rel" in paths.columns else sds_arr
+    far_arr = paths["far_unobs"].to_numpy().astype(bool) if "far_unobs" in paths.columns else None
     h_arr = paths["horse_no"].to_numpy().astype(np.int64)
     t0 = float(np.nanmin(t_arr)) if (t_r0 is None and len(t_arr)) else float(t_r0 or 0.0)
 
     era = era_lat_metres(d_arr, t_arr, lat_arr, sdl_arr, t0, info)
     seg = era["seg"]
-    lanes, used = lane_features(t_arr, d_arr, lat_arr, sdl_arr, seg, info.venue, info.date)
+    lanes, used = lane_features(t_arr, d_arr, lat_arr, sdl_arr, seg, info.venue, info.date, far_unobs=far_arr)
     pitch = _segment_pitch_array(seg, used)
 
-    is_free = free_mask(h_arr, t_arr, s_arr, lat_arr, sds_arr, pitch)
-    has_cov = cover_mask(h_arr, t_arr, s_arr, lanes["lane_units"])
-    box = box_features(h_arr, t_arr, s_arr, d_arr, lat_arr, sds_rel, sdl_arr, lanes["lane_units"], seg, used)
+    is_free = free_mask(h_arr, t_arr, s_arr, lat_arr, sds_arr, pitch, far_unobs=far_arr)
+    has_cov = cover_mask(h_arr, t_arr, s_arr, lanes["lane_units"], far_unobs=far_arr)
+    box = box_features(
+        h_arr, t_arr, s_arr, d_arr, lat_arr, sds_rel, sdl_arr, lanes["lane_units"], seg, used, far_unobs=far_arr
+    )
 
     node_df = paths.with_columns(
         [
@@ -801,6 +829,7 @@ def featurize_paths(
         "t_r0": t0,
         "lane_classes": used,
         "recon_ok": None if contract is None else contract.get("quality", {}).get("recon_ok"),
+        "far_unobs_share": None if contract is None else contract.get("quality", {}).get("far_unobs_share"),
     }
     return node_df, horse_df, meta
 

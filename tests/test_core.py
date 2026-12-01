@@ -531,6 +531,45 @@ def test_a_constant_speed_chunk_has_no_scatter():
     assert ch["ch_scat"][0] == 0.0
 
 
+def test_panel_edge_clipped_inflates_along_track_chunk_sd_and_excludes_from_view_fit():
+    """Boxes touching a horizontal panel edge (x1 <= CLIP_PX or x2 >= panel_w - CLIP_PX) and truncated in width
+    (< CLIP_W_FRAC of the frame's interior median width) get extra along-track sd (CLIP_SD_S scaled by clipped
+    fraction), reduced along-track scatter penalty, unchanged lateral sd, and are excluded from the frame's affine
+    view map fit when >= 4 interior boxes exist. Full-width boxes merely grazing the edge are not flagged."""
+    rows = np.array([
+        [0, 10.0, 200.0, 20.0, 30.0, 0.8],   # x1 = 0.0, w=20 < 0.85*34 -> left-clipped
+        [0, 935.0, 200.0, 20.0, 30.0, 0.8],  # x2 = 945.0, w=20 < 0.85*34 -> right-clipped
+        [0, 18.0, 200.0, 36.0, 30.0, 0.9],   # x1 = 0.0, full width (36 >= 0.85*34) -> grazing, not clipped
+        [0, 400.0, 200.0, 34.0, 30.0, 0.9],  # interior
+        [0, 500.0, 200.0, 34.0, 30.0, 0.9],  # interior
+        [0, 0.0, 200.0, 0.0, 0.0, 0.9],      # zero-width synthetic stub -> not clipped
+    ])
+    clip = core.panel_edge_clipped(rows, panel_w=945.0)
+    assert clip.tolist() == [True, True, False, False, False, False]
+    assert not core.panel_edge_clipped(rows, panel_w=None).any()
+
+    t = np.array([0.0, 0.1, 0.2, 0.3, 0.4])
+    s = 100.0 + 16.0 * t + np.array([0.0, 1.5, 0.0, -1.5, 0.0])
+    lat = np.full(5, 3.0)
+    seg, cam = np.zeros(5, int), np.zeros(5, bool)
+    _cid0, ch0 = core.chunks(t, s, lat, seg, cam)
+    _cid1, ch1 = core.chunks(t, s, lat, seg, cam, clip=np.ones(5, bool))
+    assert np.isclose(ch1["ch_sds"][0], np.hypot(ch0["ch_sds"][0], core.CLIP_SD_S))
+    assert np.isclose(ch1["ch_sdl"][0], ch0["ch_sdl"][0])
+    assert ch1["ch_scat"][0] < ch0["ch_scat"][0] * 0.25
+
+    # view_maps ignores an edge-pinned outlier when >= 4 interior boxes exist
+    s_v = np.array([100.0, 110.0, 120.0, 130.0, 95.0])
+    lat_v = np.array([1.0, 3.0, 2.0, 4.0, 2.0])
+    cx_true = 200.0 + 5.0 * (s_v - 100.0)
+    cy_true = 150.0 + 25.0 * lat_v
+    rows_v = np.c_[np.zeros(5), cx_true, cy_true, np.full(5, 30.0), np.full(5, 30.0), np.full(5, 0.9)]
+    rows_v[4, 1], rows_v[4, 3] = 8.0, 16.0  # x1 = 0.0, w=16 < 0.85*30, pinned far off the linear map
+    V = core.view_maps(rows_v, np.zeros(5), s_v, lat_v, np.full(5, 0.97), 540.0, 945.0, True,
+                       clip=core.panel_edge_clipped(rows_v, 945.0))
+    assert np.isclose(V["A"][0, 0, 0], 5.0, atol=1e-6) and V["n"][0] == 5.0
+
+
 def test_mean_scatter_is_the_scatter_about_each_chunk_mean():
     rows, t, s, lat, who = _race(n_h=2, speeds=[16.0, 15.0], start_s=[100.0, 96.0])
     ev = _evidence(rows, t, s, lat, [np.flatnonzero(who == h) for h in range(2)], np.array([1, 2]))
