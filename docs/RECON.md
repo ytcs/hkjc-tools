@@ -117,7 +117,7 @@ inputs: forcing a stage re-runs every requested stage downstream of it. A reques
 some outputs (large files deleted for space) is regenerated without invalidating its consumers (the pipeline
 is deterministic). Artifacts are written to a temporary file and renamed, so a killed stage never reads as
 done; a failed stage terminates the background stages.
-Stages that read a later part of a replay (film, finish, silk, the shifted clock search) seek to the IDR keyframe
+Stages that read a later part of a replay (film, finish, the shifted clock search) seek to the IDR keyframe
 before the first frame they need (`video.decode_from`; same frame indices and pixels as decoding from frame 0, else
 it decodes from frame 0). ONNX Runtime sessions (avatar detector, OCR) run with intra-op spin-waiting off
 (`ortsession.no_spin`): same threads and work split, identical outputs. Devices and scheduling: §6.
@@ -142,7 +142,9 @@ blue banner passes as discs) plus ≥ 2 discs, the top-strip test, and no textur
 smoother); once the render has started the odometer text is not required (it disappears near the finish).
 
 The render updates at 10 Hz in 25 fps video, so new ticks start 2 and 3 frames apart; a frame within mean |diff|
-3.0 of the last kept frame is a duplicate. Panels are cached as JPEG with their video index as timestamp.
+3.0 of the last kept frame is a duplicate. Panels are cached twice with their video index as timestamp: as JPEG
+(`frames.bin`, read by detection and the HUD) and lossless (`frames_raw.u8`, the decoder's pixels, read by the silk and
+appearance crops, so neither decodes the video again).
 - `video.film_keep` drops live start film that passes the render gate before the render. Film changes on every
   frame (static gate shots thin to 2–3 frame gaps); the render never changes on two consecutive frame pairs. The
   render starts at its first 10 inter-frame gaps alternating 2 and 3 frames, if a run of ≥ 10 consecutive 1-frame
@@ -333,10 +335,11 @@ Silk render only (the circle render has no avatars, and its run writes nothing h
 every detection of `dets.npz` with the learned render-appearance model and writes `appearance.npz` (rows = dets.npz
 rows): per detection the calibrated log p(runner | crop) over the race's runners with an official silk (`logp`),
 the raw scaled cosines, the 64-dim crop embedding, and the `dets_md5` / `n_dets` of the detections it was computed
-from. Inputs: the detections and panel box, the aerial video (only frames with a detection are decoded), the
-runners' official silk GIFs and the weights under `models/render_appearance/` (crop and silk towers, their input
-standardisation, the render temperature and a frozen ImageNet ResNet-18, run through OpenVINO on the CPU at f32).
-A guard re-computes each detection's silk feature on the decoded panel and counts mismatches against `silk.npz`
+from. Inputs: the detections and panel box, the lossless panels of the frame cache (`frames_raw.u8`), the runners'
+official silk GIFs and the weights under `models/render_appearance/` (crop and silk towers, their input
+standardisation, the render temperature and a frozen ImageNet ResNet-18, run in torch at f32 on CUDA under
+`HKJC_DEVICE=cuda`, else on the CPU; deterministic cuDNN, no TF32). A guard re-computes each detection's silk feature
+on the panel and counts mismatches against `silk.npz`
 (`silk_mismatch`). The stage reads no outcome data and no evidence the mask withholds, so masked runs share it.
 
 ### The core: identify, fuse_video, fuse_final (`recon.core`)
