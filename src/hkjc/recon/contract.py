@@ -8,6 +8,9 @@ paths.parquet carries
   valid        the node lies in a validity-flagged stretch of the horse (``flag_stretches``)
   pos_ok       position flag: the horse is observed and firm at the node, and its video-only path agrees with the
                official times at the bounding visible official boundaries (``position_crossings``, ``node_pos_ok``)
+  far_unobs    the node lies in a stretch of >= FAR_MIN_S s without a render observation of the horse while it is
+               >= FAR_BEHIND_M m behind the leader (beyond the render's window): the position there is inferred, not
+               seen (``far_unobserved``)
   sd_s_axis, sd_s_horse, sd_s_gap, sd_s_ident, sd_s_rel, sd_s_total   along-track error terms sd_s omits
                (``uncertainty_columns``): the shared axis, a per-horse OU term (variance ``HORSE_VAR``, correlation
                time ``HORSE_TAU_S``), a long-gap term and an identity term; field-relative and total sd
@@ -476,6 +479,60 @@ def lat_m_err(venue, seg, sd_lat_m, dev, x) -> dict:
             "sd_lat_m_total": np.sqrt(sd ** 2 + h ** 2 + n ** 2 + sc ** 2)}
 
 
+# ------------------------------------------------------------------------------------------- beyond the render window
+# The render frames the leaders; a horse far behind falls off its trailing edge and its path there is inferred (from the
+# official times at the boundaries and the motion prior), not observed. A node is far_unobs when it lies in a run of
+# nodes without an observation lasting >= FAR_MIN_S, between the race's first render observation and the leader's
+# finish, and the horse is >= FAR_BEHIND_M behind the leader (the largest s of the field at that time) at the node.
+FAR_MIN_S, FAR_BEHIND_M = 3.0, 25.0
+
+
+def far_unobserved(P) -> np.ndarray:
+    """Per row of the paths frame ``P`` (horse_no, t, s, d, n_obs): the far_unobs flag (rule above)."""
+    import polars as pl
+
+    tk = (P["t"].to_numpy() * 100).round().astype(np.int64)
+    s = P["s"].to_numpy()
+    n = P["n_obs"].to_numpy()
+    hno = P["horse_no"].to_numpy()
+    out = np.zeros(len(P), bool)
+    if not len(P) or not (n > 0).any():
+        return out
+    lead = pl.DataFrame({"tk": tk, "s": s}).group_by("tk").agg(pl.col("s").max())
+    lead = dict(zip(lead["tk"].to_list(), lead["s"].to_list()))
+    behind = s - np.array([lead[k] for k in tk]) <= -FAR_BEHIND_M
+    t = tk / 100.0
+    t0 = float(t[n > 0].min())
+    fin = t[P["d"].to_numpy() <= 0]
+    t1 = float(fin.min()) if len(fin) else float(t.max())
+    for h in np.unique(hno):
+        idx = np.flatnonzero(hno == h)
+        idx = idx[np.argsort(t[idx], kind="stable")]
+        live = (t[idx] >= t0) & (t[idx] <= t1) & (n[idx] == 0)
+        k = 0
+        while k < len(idx):
+            if not live[k]:
+                k += 1
+                continue
+            j = k
+            while j + 1 < len(idx) and live[j + 1]:
+                j += 1
+            if t[idx[j]] - t[idx[k]] >= FAR_MIN_S:
+                run = idx[k:j + 1]
+                out[run] = behind[run]
+            k = j + 1
+    return out
+
+
+def far_summary(P, far) -> dict:
+    """Race-level far_unobs summary for contract.json: share of horse-time and seconds per horse."""
+    t = P["t"].to_numpy()
+    hno = P["horse_no"].to_numpy()
+    dt = float(np.median(np.diff(np.unique(np.round(t, 2))))) if len(t) > 1 else 0.0
+    per = {int(h): round(float(far[hno == h].sum()) * dt, 1) for h in np.unique(hno) if far[hno == h].any()}
+    return {"far_unobs_share": float(far.mean()) if len(far) else 0.0, "far_unobs_s": per}
+
+
 # ------------------------------------------------------------------------------------------------------ quality flag
 MAX_CLUTTER_RATE = 0.05  # race-level clutter ceiling for recon_ok
 
@@ -592,6 +649,10 @@ def describe(stretches, frozen=(), crossings=(), anchors=None, quality=None) -> 
                                    "hold_s": FROZEN_HOLD, "rule": "the same near-cloth list read (all slots the field "
                                    "fills, <= 1 inversion against ascending order) held >= hold_s: its frames are not "
                                    "legend reads for the silk gate, and no stretch spans the window"}},
+        "far_unobs": {"min_s": FAR_MIN_S, "behind_m": FAR_BEHIND_M, "rule": "node in a run of nodes without a render "
+                      "observation lasting >= min_s, between the race's first render observation and the leader's finish, "
+                      "with the horse >= behind_m behind the leader at the node: the position is inferred, not seen; the "
+                      "race's share of horse-time and seconds per horse are in quality"},
         "pos_ok": {"crossings": _finite(list(crossings)), "win_s": POS_WIN, "tau_m": POS_TAU, "firm_sd_m": FIRM_SD,
                    "min_field": POS_MIN_FIELD,
                    "crossing_rule": "pass = observed (final-labelled detection within win_s of the final path's "

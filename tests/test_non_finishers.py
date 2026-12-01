@@ -193,14 +193,23 @@ def test_an_excluded_horse_takes_no_segment_even_where_its_evidence_is_strongest
     assert lab[0] != 1 and lab.tolist() == [-1, 0]
 
 
-def test_a_non_finishers_path_ends_at_its_last_labelled_detection(tmp_path):
+def test_a_non_finishers_path_ends_at_its_last_labelled_detection_or_last_official_time(tmp_path):
+    class _Info:
+        @staticmethod
+        def official_boundaries():
+            nan = np.nan
+            return [800.0, 400.0, 0.0], {1: [20.0, 45.0, 70.0], 2: [nan, nan, nan], 4: [21.0, 46.0, nan],
+                                         5: [22.0, 48.5, nan]}
+
     run = RaceRun.__new__(RaceRun)
     run.dir = tmp_path
-    run._nonfin = {4: 1150.0, 2: -np.inf}
-    paths = {h: _path(h, 15.0) for h in (1, 2, 4)}
-    np.savez(tmp_path / "tracks.npz", t=np.array([10.0, 50.0, 60.0, 70.0]))
-    np.savez(tmp_path / "det_labels_final.npz", labels=np.array([4, 4, 4, 1]))
+    run.info = _Info()
+    run._nonfin = {4: 1150.0, 2: -np.inf, 5: 1150.0}
+    paths = {h: _path(h, 15.0) for h in (1, 2, 4, 5)}
+    np.savez(tmp_path / "tracks.npz", t=np.array([10.0, 50.0, 60.0, 70.0, 30.0]))
+    np.savez(tmp_path / "det_labels_final.npz", labels=np.array([4, 4, 4, 1, 5]))
     out = run._end_at_last_label(paths)
-    assert 2 not in out  # no labelled detection: no path
-    assert out[4].t[-1] == 60.0 and len(out[4].s) == len(out[4].t)
+    assert 2 not in out  # neither a labelled detection nor an official time: no path
+    assert out[4].t[-1] == 60.0 and len(out[4].s) == len(out[4].t)  # last detection after its last official time
+    assert out[5].t[-1] == 48.5  # last official time (400 m) after its last detection (30 s): the path runs to it
     assert len(out[1].t) == 1601

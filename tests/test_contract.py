@@ -276,3 +276,36 @@ def test_recon_quality_flags_clashes_high_clutter_and_low_boundary_pass():
     q_bnd = contract.recon_quality([1, 2], [0, 1], [{"pass": False}, {"pass": False}, {"pass": True}])
     assert q_bnd["recon_ok"] is False
     assert any(f.startswith("low_boundary_pass:") for f in q_bnd["flags"])
+
+
+def test_far_unobs_flags_long_unobserved_stretches_far_behind_only():
+    """far_unobs: a run without observation >= FAR_MIN_S while >= FAR_BEHIND_M behind the leader; a short run far
+    behind, a long run close behind, and the stretch before the first render observation are not flagged."""
+    import polars as pl
+
+    from hkjc.recon import contract as ct
+
+    t = np.round(np.arange(0.0, 60.0, 0.1), 1)
+    dist = 1000.0
+    lead_s = 17.0 * t
+    rows = []
+    for h, gap in ((1, 0.0), (2, 10.0), (3, 40.0)):
+        s = lead_s - gap
+        n = np.ones(len(t), int)
+        n[t < 5.0] = 0  # before the first render observation
+        if h == 3:
+            n[(t >= 20.0) & (t < 30.0)] = 0  # 10 s unobserved, 40 m behind: flagged
+            n[(t >= 40.0) & (t < 42.0)] = 0  # 2 s: too short
+        if h == 2:
+            n[(t >= 20.0) & (t < 30.0)] = 0  # 10 s unobserved but 10 m behind: not far
+        rows.append(pl.DataFrame({"horse_no": h, "t": t, "s": s, "d": dist - s, "n_obs": n}))
+    P = pl.concat(rows)
+    far = ct.far_unobserved(P)
+    h3 = (P["horse_no"].to_numpy() == 3)
+    tt = P["t"].to_numpy()
+    assert far[h3 & (tt >= 20.0) & (tt < 30.0)].all()
+    assert not far[h3 & (tt >= 40.0) & (tt < 42.0)].any()
+    assert not far[P["horse_no"].to_numpy() == 2].any()
+    assert not far[tt < 5.0].any()
+    summ = ct.far_summary(P, far)
+    assert set(summ["far_unobs_s"]) == {3} and abs(summ["far_unobs_s"][3] - 10.0) < 0.2

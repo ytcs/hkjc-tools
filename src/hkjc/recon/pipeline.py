@@ -1479,6 +1479,8 @@ class RaceRun:
         P = P.with_columns(valid=pl.Series(valid_col))
         crossings, pos = ct.position_flag(self, P)
         P = P.with_columns(pos_ok=pl.Series(pos))
+        far = ct.far_unobserved(P)
+        P = P.with_columns(far_unobs=pl.Series(far))
         T = np.load(self.p("tracks.npz"), allow_pickle=True)
         Lf = np.load(self.p("det_labels_final.npz"))["labels"]
         style = self.render_style()
@@ -1496,7 +1498,7 @@ class RaceRun:
         err = ct.lat_m_err(self.info.venue, seg, P["sd_lat_m"].to_numpy(), P["lat_m"].to_numpy() - self.LAT_MAP[0],
                            d_ - self.info.geometry.home_straight(self.info.course))  # provisional (contract.LAT_M_ERR)
         P = P.with_columns(**{k: pl.Series(v) for k, v in err.items()})
-        quality = ct.recon_quality(Lf, T["rows"][:, 0], crossings)
+        quality = {**ct.recon_quality(Lf, T["rows"][:, 0], crossings), **ct.far_summary(P, far)}
         with self.out("contract.json") as fp:
             fp.write_text(json.dumps(ct.describe(stretches, ct.frozen_windows(self), crossings, anchors,
                                                  quality=quality), indent=1, default=float))
@@ -1819,19 +1821,25 @@ class RaceRun:
         return out
 
     def _end_at_last_label(self, paths) -> dict:
-        """Stopped horses' paths end at their last labelled detection (no prior-only extension to the grid's end); one
-        with no labelled detection has no path."""
+        """Stopped horses' paths end at the later of their last labelled detection and their last visible official
+        time (the boundary it still ran to, a fused observation; no prior-only extension to the grid's end); one with
+        neither has no path."""
         out = dict(paths)
         if not self._nonfin:
             return out
         T = np.load(self.p("tracks.npz"), allow_pickle=True)
         lab = np.load(self.p("det_labels_final.npz"))["labels"]
+        _bnd, cum = self.info.official_boundaries()
         for h in self._nonfin:
             if h not in out:
                 continue
             p = out[h]
             tl = T["t"][lab == h]
-            k = int(np.searchsorted(p.t, tl.max(), side="right")) if len(tl) else 0
+            c = np.asarray(cum.get(h, []), float)
+            ends = [float(tl.max())] if len(tl) else []
+            if np.isfinite(c).any():
+                ends.append(float(np.nanmax(c)))
+            k = int(np.searchsorted(p.t, max(ends), side="right")) if ends else 0
             if k < 2:
                 del out[h]
             elif k < len(p.t):
