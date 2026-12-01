@@ -580,8 +580,13 @@ video labels and the starts. The official interior times re-identify horses in t
    boundary and the line, per render style: silk 1.07 m, disc 0);
 2. runs the core with the draw, the official times and the stopped horses' exclusions;
 3. re-evaluates the state once on the metric-line shape (HV), labels fixed;
-4. ends stopped horses at their last labelled detection;
-5. locally C1-warps the last section onto the official finish and (beyond `SUB_DEAD_ZONE = 0.04 s`) the 200 m sub-split (`calibration.official_retime`).
+4. separates paths laterally over occlusion gaps (`core.repel_lateral`): a precision-weighted quadratic tether to the
+   posterior lateral plus a compact C² barrier between pairs closer than `REPEL_S` (2 m) along and a per-race
+   clearance radius across, weighted by 1 − obs_i·obs_j so directly observed nodes stay pinned (`REPEL_OBS_PIN`), a soft
+   tether (`REPEL_TETHER_SD`) against free-end drift, bounded to the track, from `REPEL_S_START` (50 m) to
+   `REPEL_D_END` (5 m) before the line; s is unchanged;
+5. ends each stopped horse's path at the later of its last labelled detection and its last visible official time;
+6. locally C1-warps the last section onto the official finish and (beyond `SUB_DEAD_ZONE = 0.04 s`) the 200 m sub-split (`calibration.official_retime`).
 
 ### Lateral in metres
 
@@ -633,7 +638,14 @@ after the path and metre columns and writes `contract.json` and `det_margins_fin
 - Lateral-metre error (`contract.lat_m_err`, provisional): `sd_lat_m_horse`, `sd_lat_m_node` (Sha Tin bend/home only),
   `sd_lat_m_scale` (race-level shared scale sd wherever `lat_m` is defined), and `sd_lat_m_total`.
 - `det_margins_final.npz`: per tracks row, 2 log(p/(1 − p)) of the final label from `core.probability_output` (NaN where unlabelled).
-- `contract.json`: race-level `quality` (`recon_ok`, `flags`, `clash_frames`, `clutter_rate`, `boundary_pass_rate`),
+- `far_unobs`: the horse is beyond the render's window (`contract.far_unobserved`): the node lies in a run of ≥
+  `FAR_MIN_S` (3 s) without a render observation, between the race's first render observation and the leader's finish,
+  and the horse is ≥ `FAR_BEHIND_M` (25 m) behind the leader there. Its position at such a node is inferred from the
+  official times and the motion prior, not seen; `pos_ok` is false there too (unobserved), but `far_unobs` marks the
+  stretches where the inferred order itself is unreliable.
+- `contract.json`: race-level `quality` (`recon_ok`, `flags`, `clash_frames`, `clutter_rate`, `boundary_pass_rate`,
+  `far_unobs_share` (share of horse-time) and `far_unobs_s` (seconds per flagged horse); `far_unobs` does not enter
+  `recon_ok`),
   uncertainty definitions (including `HORSE_TAU_S` and axis anchors), flagged stretches, frozen legend windows,
   crossing verdicts, and `NOISE_TABLE`.
 
@@ -799,7 +811,8 @@ identical. Not bit-exact:
 - **Video resolution.** The pipeline assumes a 1920 × 1080 aerial feed; seasons before 2023-05 are 1280 × 720.
 - **Non-finishers.** A stopped horse (PU, FE, DNF) is barred from detections only from `NONFIN_BLIND` (50 m) before
   its first boundary without a time, so before that its label can still ride another horse's avatar, and its path
-  ends at its last labelled detection, not where it stopped. An unseated horse (UR) has no rule: its path runs to the
+  ends at the later of its last labelled detection and its last visible official time, not where it stopped (beyond
+  the render's window the stretch to that time is inferred and `far_unobs`). An unseated horse (UR) has no rule: its path runs to the
   grid end (growing sd) and can take another runner's detections. With the finish withheld (evaluation masks) no
   placing code is visible, so no rule applies and a non-finisher's label can ride a finisher's avatar to the line. In
   the video-only product nothing marks a non-finisher. Its completed sections count for coverage and `sectional_mae`, but
@@ -810,4 +823,9 @@ identical. Not bit-exact:
   odometer changes only every 0.4 s, so a raw tick is 0–0.4 s late.
 - **No real-camera positions.** Drone and patrol give no positions; before the first render frame there are no
   video positions, and nothing independent of the render checks lateral position in-race.
-- **No non-overlap constraint.** Fusion does not keep horses from occupying the same place.
+- **Beyond the render's window.** The render frames the leaders; a horse more than about 30 m behind gets no render
+  detection, and its position is inferred between the official times. There the inferred order against nearby
+  horses can be wrong (`far_unobs` marks those stretches). The TV feed's side-on shots often show such horses with
+  identifiable silks; they are not used for this.
+- **Lateral exclusion only over gaps.** `repel_lateral` separates horses only where at least one of a pair is
+  unobserved; directly observed tight passes keep the render's lateral, and s is never moved.

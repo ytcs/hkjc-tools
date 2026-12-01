@@ -38,12 +38,12 @@ uv run --group vision python -m hkjc.recon 20260603 HV 8 [--force fuse_final,val
 
 Weights are expected in `models/` (`avv_avatar_yolo11n.onnx`/`.pt`, the self-trained render-avatar detector;
 `coco_yolov8x.pt` from Ultralytics; `render_appearance/`, the silk render's appearance model and its frozen
-ResNet-18). They are not distributed in git.
+ResNet-18). The detector weights are not distributed in git; `render_appearance/` is tracked.
 Environment variables (all optional; unset = CPU):
 
 | Variable | Effect |
 |---|---|
-| `HKJC_DEVICE` | `cuda` or `intel:<device>` (OpenVINO, e.g. `intel:gpu`) for the avatar detector; `intel:` also runs the OCR recogniser on that device. The film detector follows it unless `HKJC_FILM_DEVICE` is set. |
+| `HKJC_DEVICE` | `cuda` or `intel:<device>` (OpenVINO, e.g. `intel:gpu`) for the avatar detector; `cuda` also runs the appearance ResNet-18 (torch), `intel:` the OCR recogniser on that device. The film detector follows it unless `HKJC_FILM_DEVICE` is set. |
 | `HKJC_FILM_DEVICE` | Film detector device, e.g. `intel:gpu` (OpenVINO at FP32: film stage 3–4× faster, crossings within 0.02 s of CPU; needs the export `models/coco_yolov8x_544x960_openvino_model`). |
 | `HKJC_MATCH_DEVICE` | `cuda` or `cpu`: brute-force ORB matching in a helper process, index-identical to OpenCV. Unset: OpenCV. |
 | `HKJC_OCR_DEVICE` | `cuda`: OCR recogniser on ONNX Runtime CUDA (not bit-exact vs CPU; fails if the CUDA provider is missing). |
@@ -92,7 +92,7 @@ src/hkjc/recon/   race info + videos -> paths
     calibration.py lateral-to-metres mapping, shared metric bias, and local C1 finish re-timing
     nbk.py        Numba kernels for the core's hot loops (band Cholesky, O(n) kin_costs, HMM fault chains)
     fusion.py     path and observation containers, the physics prior
-    contract.py   output contract: path quality flags (valid, pos_ok, recon_ok), calibrated uncertainty, contract.json
+    contract.py   output contract: path quality flags (valid, pos_ok, far_unobs, recon_ok), calibrated uncertainty, contract.json
     validate.py   fixed gates on the video-only paths vs the full official record
     audit.py      label-free consistency invariants of a reconstruction (audit.json)
 src/hkjc/model/   downstream race-modelling features, L2 trip expectation, and L1+L4 rating filter
@@ -101,6 +101,6 @@ src/hkjc/model/   downstream race-modelling features, L2 trip expectation, and L
     rating_filter.py consolidated NumPy/JAX L1+L4 state-space rating filter, quadrature pricing, and Benter L5 eval
 docs/RECON.md     architecture: stages, artifacts, mask and held-out evaluation, gates, environment, known limitations
 docs/HKJC_*.md    HKJC data sources and track specifications
-models/           detector and render-appearance weights (git-ignored)
+models/           detector weights (git-ignored) and the render-appearance model (tracked)
 ```
 
